@@ -174,7 +174,8 @@ fn grab_release(
     mut commands: Commands,
     settings: Res<InteractSettings>,
     rig: Query<&GlobalTransform, With<XrRig>>,
-    mut hands: Query<(Entity, &XrHand, &HandState, &Transform, &PoseVelocity, &mut HandFocus)>,
+    mut hands: Query<(Entity, &XrHand, &HandState, &Transform, &mut HandFocus)>,
+    velocities: Query<&PoseVelocity>,
     pointers: Query<(Entity, &XrPointer, &Transform)>,
     mut bodies: Query<(&Transform, &Grabbable, Option<&Held>, &mut LinearVelocity, &mut AngularVelocity)>,
     mut grabbed: MessageWriter<Grabbed>,
@@ -184,18 +185,22 @@ fn grab_release(
 ) {
     let Ok(rig) = rig.single() else { return };
     let mut steals = Vec::new();
-    for (hand_entity, hand, state, hand_tf, vel, mut focus) in &mut hands {
+    for (hand_entity, hand, state, hand_tf, mut focus) in &mut hands {
         let side = hand.0;
         // Release.
         if let Some(held) = focus.holding
             && !state.squeeze.pressed()
         {
             focus.holding = None;
-            if let Ok((_, grab, h, mut lin, mut ang)) = bodies.get_mut(held)
-                && h.is_some_and(|h| h.side == side)
+            if let Ok((_, grab, Some(h), mut lin, mut ang)) = bodies.get_mut(held)
+                && h.side == side
             {
-                lin.0 = vel.linear * grab.throw_scale;
-                ang.0 = vel.angular;
+                // Throw with the smoothed velocity of whatever was carrying it.
+                let vel = velocities.get(h.grabber).or_else(|_| velocities.get(hand_entity));
+                if let Ok(vel) = vel {
+                    lin.0 = vel.linear * grab.throw_scale;
+                    ang.0 = vel.angular;
+                }
                 commands.entity(held).remove::<Held>();
                 released.write(Released { entity: held, side, velocity: lin.0 });
             }
@@ -244,7 +249,7 @@ fn grab_release(
     }
     // Hand-to-hand transfer: the other hand lets go.
     for (side, entity) in steals {
-        for (_, hand, _, _, _, mut focus) in &mut hands {
+        for (_, hand, _, _, mut focus) in &mut hands {
             if hand.0 == side && focus.holding == Some(entity) {
                 focus.holding = None;
             }

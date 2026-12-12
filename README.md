@@ -1,5 +1,104 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# game_engine
+# Forge
 
-Created in [T3 Code](https://t3.codes).
+A VR-first game engine. **Prototype in the browser, ship native.**
+
+One Rust codebase runs as:
+
+| Target | Command | XR backend | When to use |
+|---|---|---|---|
+| Browser (WebXR) | `./forge web sandbox` | Forge's own WebXR bridge | Fast iteration; send a link to a headset |
+| Desktop / PC VR | `./forge run sandbox` | OpenXR (SteamVR, Meta Link, Monado, WMR) | Max-perf native |
+| Quest standalone | `./forge quest sandbox --install` | OpenXR (Meta runtime) | Ship on-device |
+
+With no headset, every target drops into a **keyboard + mouse VR simulator** with simulated hands, so you can build interactions at your desk.
+
+## What's in the box
+
+Forge builds on [Bevy 0.19](https://bevyengine.org) (ECS, PBR renderer, glTF, audio, UI, assets) and adds the VR layer:
+
+- **One XR API on every backend.** `XrRig`, `XrHead`, `XrHand(Side)`, `XrPointer(Side)` and `HandState` (trigger, grip, stick, A/B/X/Y, menu, all with edge detection). Game code never sees OpenXR or WebXR.
+- **WebXR for Bevy.** Bevy has no WebXR support, so Forge adds it: the browser drives the frame loop from `XRSession.requestAnimationFrame`, poses and controllers go to Rust, Bevy renders both eyes into its WebGL2 canvas, and Forge copies that into the XR layer.
+- **OpenXR native** via [bevy_mod_openxr](https://crates.io/crates/bevy_mod_openxr), with action bindings for Quest Touch/Touch Plus/Pro, Index, Pico 4 and the generic Khronos controller. Includes haptics and hand tracking.
+- **Physics** via [Avian](https://crates.io/crates/avian3d), at 90 Hz with render interpolation.
+- **Interactions.** `Grabbable` covers near grab and distance (ray) grab. Held objects move by velocity, so they still collide with the world, and they throw using the hand's smoothed velocity. You can pass objects between hands, and `Activated` messages fire on the trigger, which is useful for guns and tools.
+- **Locomotion:** smooth move, snap turn, and an arc teleport that rejects slopes and dynamic objects.
+- **Data-driven scenes.** `*.scene.ron` files describe primitives, glTF models, lights, physics and tags. They hot-reload with `--dev`.
+- **Dev tools.** F3 shows an FPS overlay. `FORGE_AUTOSHOT=out.png` takes an automated screenshot for smoke tests. Add `?emulate` to the web URL to emulate a Quest 3 with Meta's [IWER](https://github.com/meta-quest/immersive-web-emulation-runtime) in any desktop browser.
+
+## Quick start
+
+```sh
+./forge run sandbox          # native window (or headset if an OpenXR runtime is active)
+./forge run sandbox --dev    # + asset hot reload: edit games/sandbox/assets/*.scene.ron live
+./forge web sandbox          # http://localhost:8080   (?emulate for a fake Quest 3)
+./forge web sandbox --release
+./forge release sandbox      # LTO'd native build in dist/native/sandbox
+./forge new mygame           # scaffold games/mygame
+```
+
+**On a Quest, from the browser:** run `./forge web sandbox`, connect the headset over USB, run `adb reverse tcp:8080 tcp:8080`, then open `http://localhost:8080` in the Quest Browser and press **Enter VR**. For wireless, serve over HTTPS, since WebXR needs a secure context.
+
+**Quest native:** see the one-time setup at the top of [`tools/quest.sh`](tools/quest.sh) (Android NDK, `cargo-apk`, the Khronos OpenXR loader).
+
+### Desktop simulator controls
+
+| Input | Action |
+|---|---|
+| Click / Esc | Capture / release mouse |
+| Mouse, WASD, Shift, Space/Ctrl | Look, move, run, up/down |
+| LMB / RMB | Right trigger / right grip (grab) |
+| Mouse wheel | Push / pull the right hand |
+| E / R | Right A / B |
+| Z / X / F / G | Left trigger / grip / X / Y |
+| Tab | Menu |
+| F3 | FPS overlay |
+
+## Writing a game
+
+```rust
+use forge::prelude::*;
+
+pub fn main() -> AppExit {
+    let mut app = forge::app(ForgeSettings::new("My Game"));
+    app.add_systems(Startup, setup).add_systems(Update, shoot);
+    forge::run(app)
+}
+
+fn setup(mut commands: Commands, assets: Res<AssetServer>) {
+    commands.spawn(ForgeSceneRoot(assets.load("main.scene.ron")));
+}
+
+fn shoot(input: XrInput, mut activated: MessageReader<Activated>) {
+    if input.state(Side::Right).primary.just_pressed { /* A pressed */ }
+    for ev in activated.read() { /* trigger pulled while holding ev.entity */ }
+}
+```
+
+Everything Bevy can do still works: write systems, spawn glTF models, add plugins. See [`games/sandbox`](games/sandbox) for a working example. It has a table of throwable objects, a block tower, teleport platforms and a blaster.
+
+## Layout
+
+```
+crates/forge/src/
+  xr.rs             unified XR API (rig, head, hands, pointers, input, haptics, velocity)
+  backend_openxr.rs native OpenXR backend (actions, bindings, spaces, haptics)
+  web/mod.rs        browser platform + WebXR backend (frame loop, input, eye cameras)
+  flat.rs           desktop VR simulator
+  interact.rs       grab / throw / distance grab / activate
+  locomotion.rs     smooth move, snap turn, teleport
+  scene.rs          *.scene.ron loader with hot reload
+  visuals.rs        default controller models
+  devtools.rs       FPS overlay, automated screenshots
+web/                forge.js runtime (WebXR session, input, compositor blit) + index.html
+games/sandbox/      demo game
+tools/quest.sh      Quest APK build
+forge               CLI
+```
+
+## Performance notes
+
+- Native release builds use fat LTO, `codegen-units = 1` and `panic = abort`. Pipelined rendering is off for lower pose latency.
+- The desktop mirror window uses vsync only in flat mode, so it never throttles the headset's frame pacing.
+- In the browser, the `?scale=0.7` URL parameter lowers WebXR resolution on slower headsets (default 0.9).

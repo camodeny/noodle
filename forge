@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Forge CLI. Usage: ./forge <command> [game] [flags]
+#
+#   web <game> [--release] [--port N]   Build for the browser (WebXR) and serve it
+#   build-web <game> [--release]        Build for the browser into dist/<game>
+#   run <game> [--dev]                  Run natively (OpenXR, or desktop simulator)
+#   release <game>                      Max-perf native build -> dist/native/<game>
+#   quest <game> [--install]            Build an APK for Quest standalone (needs Android NDK)
+#   new <name>                          Scaffold a new game from games/sandbox
+#   check                               Type-check native + wasm
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export PATH="$HOME/.cargo/bin:$PATH"
+cmd="${1:-help}"; shift || true
+
+die() { echo "forge: $*" >&2; exit 1; }
+need_game() { [[ -n "${1:-}" && -d "$ROOT/games/$1" ]] || die "unknown game '${1:-}'. Games: $(ls "$ROOT/games" | tr '\n' ' ')"; }
+
+build_web() {
+  local game="$1"; shift
+  local profile="dev" dir="debug"
+  for a in "$@"; do [[ "$a" == "--release" ]] && profile="web" && dir="web"; done
+  rustup target list --installed | grep -q wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
+  command -v wasm-bindgen >/dev/null || die "install wasm-bindgen: cargo install wasm-bindgen-cli --version 0.2.130"
+  echo "==> cargo build ($profile) for wasm32"
+  (cd "$ROOT" && cargo build -p "$game" --target wasm32-unknown-unknown --profile "$profile" --config "profile.dev.debug=false")
+  local out="$ROOT/dist/$game"
+  rm -rf "$out"; mkdir -p "$out/pkg"
+  echo "==> wasm-bindgen"
+  wasm-bindgen --target web --no-typescript --out-dir "$out/pkg" --out-name game \
+    "$ROOT/target/wasm32-unknown-unknown/$dir/$game.wasm"
+  if [[ "$profile" == "web" ]] && command -v wasm-opt >/dev/null; then
+    echo "==> wasm-opt -Oz"
+    wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/pkg/game_bg.wasm" "$out/pkg/game_bg.wasm"
+  fi
+  cp "$ROOT/web/index.html" "$ROOT/web/forge.js" "$out/"
+  [[ -d "$ROOT/games/$game/assets" ]] && cp -R "$ROOT/games/$game/assets" "$out/assets"
+  sed -i.bak "s#<title>Forge</title>#<title>$game · Forge</title>#" "$out/index.html" && rm "$out/index.html.bak"
+  echo "==> built $out ($(du -sh "$out/pkg/game_bg.wasm" | cut -f1) wasm)"
+}
+
+case "$cmd" in
+  web)
+    need_game "${1:-}"; game="$1"; shift
+    port=8080; args=()
+    while [[ $# -gt 0 ]]; do case "$1" in --port) port="$2"; shift 2;; *) args+=("$1"); shift;; esac; done
+    build_web "$game" "${args[@]+"${args[@]}"}"
+    echo "==> serving http://localhost:$port  (add ?emulate to test VR without a headset)"
+    echo "    Quest over USB: adb reverse tcp:$port tcp:$port, then open http://localhost:$port in the Quest browser"
+    cd "$ROOT/dist/$game" && exec python3 -m http.server "$port"
+    ;;
+  build-web)
+    need_game "${1:-}"; game="$1"; shift; build_web "$game" "$@" ;;
+  run)
+    need_game "${1:-}"; game="$1"; shift
+    features=()
+    for a in "$@"; do [[ "$a" == "--dev" ]] && features=(--features dev); done
+    cd "$ROOT" && exec cargo run -p "$game" "${features[@]+"${features[@]}"}"
+    ;;
+  release)
+    need_game "${1:-}"; game="$1"
+    cd "$ROOT" && cargo build -p "$game" --release
+    mkdir -p "$ROOT/dist/native/$game"
+    cp "$ROOT/target/release/$game" "$ROOT/dist/native/$game/"
+    [[ -d "$ROOT/games/$game/assets" ]] && rm -rf "$ROOT/dist/native/$game/assets" && cp -R "$ROOT/games/$game/assets" "$ROOT/dist/native/$game/assets"
+    echo "==> dist/native/$game (run it from that folder)"
+    ;;
+  quest)
+    need_game "${1:-}"; game="$1"; shift
+    exec "$ROOT/tools/quest.sh" "$game" "$@"
+    ;;
+  new)
+    name="${1:-}"; [[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || die "game name must be snake_case"
+    [[ -e "$ROOT/games/$name" ]] && die "games/$name exists"
+    mkdir -p "$ROOT/games/$name/src" "$ROOT/games/$name/assets"
+    sed "s/^name = \"sandbox\"/name = \"$name\"/" "$ROOT/games/sandbox/Cargo.toml" > "$ROOT/games/$name/Cargo.toml"
+    cat > "$ROOT/games/$name/src/main.rs" <<RS
+use forge::prelude::*;
+
+fn main() -> AppExit {
+    let mut app = forge::app(ForgeSettings::new("$name"));
+    app.add_systems(Startup, |mut commands: Commands, assets: Res<AssetServer>| {
+        commands.spawn(ForgeSceneRoot(assets.load("main.scene.ron")));
+    });
+    forge::run(app)
+}
+RS
+    cat > "$ROOT/games/$name/assets/main.scene.ron" <<RON
+(
+  clear_color: Some((0.5, 0.7, 0.9)),
+  entities: [
+    (name: Some("sun"), light: Some(Sun(illuminance: 9000.0, shadows: true)), rot: (-50.0, 30.0, 0.0)),
+    (name: Some("floor"), shape: Some(Box((20.0, 0.2, 20.0))), pos: (0.0, -0.1, 0.0), color: Some((0.35, 0.4, 0.38)), body: Static),
+    (name: Some("cube"), shape: Some(Box((0.2, 0.2, 0.2))), pos: (0.0, 1.0, -1.0), color: Some((0.9, 0.4, 0.2)), body: Dynamic, grabbable: true),
+  ],
+)
+RON
+    echo "==> created games/$name. Try: ./forge run $name   or   ./forge web $name"
+    ;;
+  check)
+    cd "$ROOT" && cargo check --workspace && cargo check --workspace --target wasm32-unknown-unknown ;;
+  *)
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

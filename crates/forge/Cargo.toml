@@ -30,3 +30,7 @@ web-sys = { workspace = true, features = [
   "KeyboardEvent", "MouseEvent", "WheelEvent", "EventTarget", "AddEventListenerOptions",
   "console", "Performance"
 ] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# cargo-apk packages a NativeActivity.
+bevy = { workspace = true, features = ["default", "android-native-activity"] }

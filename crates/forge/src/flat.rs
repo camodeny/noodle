@@ -11,6 +11,7 @@
 use crate::xr::*;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::prelude::*;
+#[cfg(not(target_family = "wasm"))]
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 /// The desktop camera, a child of [`XrHead`]. Active only in [`XrMode::Flat`].

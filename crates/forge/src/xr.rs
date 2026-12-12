@@ -73,7 +73,7 @@ pub struct XrHand(pub Side);
 
 /// A controller aim ray (forward is -Z). Local transform = aim pose in tracking space.
 #[derive(Component)]
-#[require(Transform, Visibility)]
+#[require(Transform, Visibility, PoseVelocity)]
 pub struct XrPointer(pub Side);
 
 /// Digital button with edge detection.
