@@ -128,7 +128,9 @@ fn run_script(
     move |mut commands, mut frame, mut sim, mut mouse, mut keys, mut rig, mut exit, mut locked| {
         *frame += 1;
         // Scripts act as if the mouse were captured.
-        locked.0 = true;
+        if !locked.0 {
+            locked.0 = true;
+        }
         for (_, name, arg) in steps.iter().filter(|(f, ..)| *f == *frame) {
             info!("forge script @{}: {name}={arg}", *frame);
             let on = arg == "1";

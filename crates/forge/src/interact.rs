@@ -191,7 +191,9 @@ fn grab_release(
     mut hands: Query<(Entity, &XrHand, &HandState, &Transform, &mut HandFocus)>,
     velocities: Query<&PoseVelocity>,
     pointers: Query<(Entity, &XrPointer, &Transform)>,
-    mut bodies: Query<(&Transform, &Grabbable, Option<&Held>, &mut LinearVelocity, &mut AngularVelocity)>,
+    mut bodies: Query<(&Position, &Rotation, &Grabbable, Option<&Held>, &mut LinearVelocity, &mut AngularVelocity)>,
+    held_by: Query<&Held>,
+    grabber_tf: Query<&GlobalTransform, Or<(With<XrHand>, With<XrPointer>)>>,
     mut grabbed: MessageWriter<Grabbed>,
     mut released: MessageWriter<Released>,
     mut activated: MessageWriter<Activated>,
@@ -206,17 +208,21 @@ fn grab_release(
             && !state.squeeze.pressed()
         {
             focus.holding = None;
-            if let Ok((_, grab, Some(h), mut lin, mut ang)) = bodies.get_mut(held)
-                && h.side == side
-            {
-                // Throw with the smoothed velocity of whatever was carrying it.
-                let vel = velocities.get(h.grabber).or_else(|_| velocities.get(hand_entity));
-                if let Ok(vel) = vel {
-                    lin.0 = vel.linear * grab.throw_scale;
-                    ang.0 = vel.angular;
+            // Only let go if this hand is still the holder (the other hand may have taken it).
+            let ours = held_by.get(held).map(|h| h.side == side).unwrap_or(true);
+            if ours {
+                commands.entity(held).try_remove::<Held>();
+                if let Ok((pos, _, grab, Some(h), mut lin, mut ang)) = bodies.get_mut(held) {
+                    // Throw with the smoothed velocity of whatever was carrying it, including the
+                    // swing: a held point at lever arm r moves at v + ω × r.
+                    let carrier = if velocities.contains(h.grabber) { h.grabber } else { hand_entity };
+                    if let (Ok(vel), Ok(gt)) = (velocities.get(carrier), grabber_tf.get(carrier)) {
+                        let r = pos.0 - gt.translation();
+                        lin.0 = (vel.linear + vel.angular.cross(r)) * grab.throw_scale;
+                        ang.0 = vel.angular;
+                    }
+                    released.write(Released { entity: held, side, velocity: lin.0 });
                 }
-                commands.entity(held).remove::<Held>();
-                released.write(Released { entity: held, side, velocity: lin.0 });
             }
         }
         // Activate.
@@ -229,10 +235,12 @@ fn grab_release(
         if focus.holding.is_none()
             && state.squeeze.just_pressed()
             && let Some(target) = focus.hover
-            && let Ok((obj_tf, grab, prev, _, _)) = bodies.get(target)
+            && let Ok((obj_pos, obj_rot, grab, prev, _, _)) = bodies.get(target)
         {
             let hand_world = rig_child_world(rig, hand_tf);
-            let near = hand_world.translation.distance(obj_tf.translation) < 0.35;
+            // World-space pose of the body (its Transform may be relative to a parent).
+            let obj_world = Transform::from_translation(obj_pos.0).with_rotation(obj_rot.0);
+            let near = hand_world.translation.distance(obj_world.translation) < 0.35;
             // Near grabs follow the hand; ray grabs follow the pointer so the
             // object stays where you aimed (also the natural flat-screen feel).
             let (grabber, grabber_world) = if near || grab.snap {
@@ -248,7 +256,7 @@ fn grab_release(
                 Transform::IDENTITY
             } else {
                 let inv = grabber_world.compute_affine().inverse();
-                Transform::from_matrix(Mat4::from(inv) * obj_tf.to_matrix())
+                Transform::from_matrix(Mat4::from(inv) * obj_world.to_matrix())
             };
             if let Some(prev) = prev {
                 steals.push((prev.side, target));

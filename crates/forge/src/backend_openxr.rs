@@ -113,7 +113,7 @@ fn suggest_bindings(actions: Option<Res<Actions>>, mut out: MessageWriter<OxrSug
     for profile in [
         "/interaction_profiles/oculus/touch_controller",
         "/interaction_profiles/meta/touch_controller_plus",
-        "/interaction_profiles/meta/touch_pro_controller",
+        "/interaction_profiles/facebook/touch_controller_pro",
         "/interaction_profiles/bytedance/pico4_controller",
     ] {
         list.push((profile, a.grip.as_raw(), both("input/grip/pose")));

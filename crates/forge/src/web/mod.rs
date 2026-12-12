@@ -195,7 +195,10 @@ fn step(app: &mut App, xr: &[f32]) -> bool {
         *world.resource_mut::<XrMode>() = mode;
         info!("forge: mode -> {mode:?}");
     }
-    world.resource_mut::<PointerLocked>().0 = locked && mode == XrMode::Flat;
+    let want_locked = locked && mode == XrMode::Flat;
+    if world.resource::<PointerLocked>().0 != want_locked {
+        world.resource_mut::<PointerLocked>().0 = want_locked;
+    }
     if mode == XrMode::Immersive && xr.len() >= 2 {
         let (w, h) = (xr[0] as u32, xr[1] as u32);
         set_size(world, window, w, h, 1.0);

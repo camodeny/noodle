@@ -51,13 +51,15 @@ fn locomotion(
     mut state: Local<TeleportState>,
     mut gizmos: Gizmos,
     mut rig: Query<&mut Transform, With<XrRig>>,
-    head: Query<&GlobalTransform, With<XrHead>>,
+    head: Query<&Transform, (With<XrHead>, Without<XrRig>)>,
     hands: Query<(&XrHand, &HandState)>,
     pointers: Query<(&XrPointer, &GlobalTransform)>,
     bodies: Query<(), With<RigidBody>>,
 ) {
     let Ok(mut rig) = rig.single_mut() else { return };
-    let Ok(head) = head.single() else { return };
+    let Ok(head_local) = head.single() else { return };
+    // Compose the head's world pose from fresh local transforms (GlobalTransform lags a frame).
+    let head_world = |rig: &Transform| rig.mul_transform(*head_local);
     let stick = |side: Side| {
         hands
             .iter()
@@ -69,6 +71,7 @@ fn locomotion(
 
     // Smooth locomotion relative to where you're looking.
     if settings.smooth_move && left.length() > 0.15 {
+        let head = head_world(&rig);
         let fwd = head.forward().with_y(0.0).normalize_or_zero();
         let rightv = head.right().with_y(0.0).normalize_or_zero();
         rig.translation += (fwd * left.y + rightv * left.x) * settings.smooth_speed * time.delta_secs();
@@ -81,7 +84,7 @@ fn locomotion(
     if state.snap_armed && right.x.abs() > 0.75 && !state.aiming {
         state.snap_armed = false;
         let angle = -right.x.signum() * settings.snap_angle_deg.to_radians();
-        let pivot = head.translation();
+        let pivot = head_world(&rig).translation;
         rig.rotate_around(pivot, Quat::from_rotation_y(angle));
     }
 
@@ -136,7 +139,7 @@ fn locomotion(
             state.aiming = false;
             if let Some(t) = state.target.take() {
                 // Put the *head* (not the rig origin) over the target.
-                let head_offset = (head.translation() - rig.translation).with_y(0.0);
+                let head_offset = (head_world(&rig).translation - rig.translation).with_y(0.0);
                 rig.translation = Vec3::new(t.x, t.y, t.z) - head_offset;
             }
         }

@@ -176,6 +176,7 @@ fn rebuild_scenes(
     scenes: Res<Assets<SceneFile>>,
     roots: Query<(Entity, &SceneRoot, Option<&Children>)>,
     added: Query<Entity, Added<SceneRoot>>,
+    mut built: Local<bevy::platform::collections::HashSet<Entity>>,
     mut rig: Query<&mut Transform, With<crate::xr::XrRig>>,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
@@ -192,11 +193,14 @@ fn rebuild_scenes(
     }
     for (entity, root, children) in &roots {
         let id = root.0.id();
-        let fresh = added.contains(entity) && scenes.contains(id);
+        // First build of this root (the asset may finish loading frames after the root is added),
+        // or the root component was re-inserted (e.g. a "reset level" button).
+        let fresh = scenes.contains(id) && (added.contains(entity) || !built.contains(&entity));
         if !dirty.contains(&id) && !fresh {
             continue;
         }
         let Some(scene) = scenes.get(id) else { continue };
+        built.insert(entity);
         if let Some(children) = children {
             for c in children.iter() {
                 commands.entity(c).despawn();

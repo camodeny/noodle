@@ -134,7 +134,7 @@ export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9 }) {
       const vp = layer.getViewport(v);
       data[off + 23] = vp.x; data[off + 24] = vp.y; data[off + 25] = vp.width; data[off + 26] = vp.height;
     }
-    const headOff = 3 + 2 * VIEW_STRIDE;
+    const headOff = 3 + views * VIEW_STRIDE; // must match head_base in web/mod.rs
     writePose(headOff, pose.transform);
     const handBase = headOff + 7;
     const gamepads = [null, null];

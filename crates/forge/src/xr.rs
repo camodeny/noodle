@@ -220,9 +220,29 @@ pub fn spawn_rig(
 
 const VELOCITY_WINDOW: f32 = 0.08; // seconds of history used for velocity
 
-fn estimate_velocities(time: Res<Time>, mut q: Query<(&GlobalTransform, &mut PoseVelocity)>) {
+fn estimate_velocities(
+    time: Res<Time>,
+    rig: Query<&GlobalTransform, With<XrRig>>,
+    mut last_rig: Local<Option<GlobalTransform>>,
+    mut q: Query<(&GlobalTransform, &mut PoseVelocity)>,
+) {
     let now = time.elapsed_secs();
+    // Teleports and snap turns move the rig instantly; don't turn that into a throw.
+    let rig_now = rig.single().ok().copied();
+    let jumped = match (*last_rig, rig_now) {
+        (Some(a), Some(b)) => {
+            a.translation().distance(b.translation()) > 0.3
+                || a.rotation().angle_between(b.rotation()) > 0.2
+        }
+        _ => false,
+    };
+    *last_rig = rig_now;
     for (gt, mut vel) in &mut q {
+        if jumped {
+            vel.history.clear();
+            vel.linear = Vec3::ZERO;
+            vel.angular = Vec3::ZERO;
+        }
         let (_, rot, pos) = gt.to_scale_rotation_translation();
         vel.history.push_back((now, pos, rot));
         while vel.history.len() > 2 && now - vel.history[0].0 > VELOCITY_WINDOW {

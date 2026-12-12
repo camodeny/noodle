@@ -203,16 +203,25 @@ fn flat_hands(
     scroll: Res<AccumulatedMouseScroll>,
     locked: Res<PointerLocked>,
     mut reach: Local<Option<f32>>,
+    mut lmb_suppressed: Local<bool>,
     head: Query<&Transform, (With<XrHead>, Without<XrHand>, Without<XrPointer>)>,
     mut hands: Query<(&XrHand, &mut Transform, &mut HandState), Without<XrPointer>>,
     mut pointers: Query<(&XrPointer, &mut Transform), Without<XrHand>>,
 ) {
     let Ok(head) = head.single() else { return };
     let reach = reach.get_or_insert(sim.reach);
+    // Suppress the left button from the capturing click until it is released.
+    if locked.is_changed() && locked.0 && mouse.just_pressed(MouseButton::Left) {
+        *lmb_suppressed = true;
+    }
+    if !mouse.pressed(MouseButton::Left) {
+        *lmb_suppressed = false;
+    }
     *reach = (*reach + scroll.delta.y * 0.05).clamp(0.2, 1.5);
     // Only treat the left mouse button as a trigger once the cursor is captured,
     // so the click that captures the mouse doesn't also fire.
-    let lmb = locked.0 && mouse.pressed(MouseButton::Left);
+    // Ignore a press that began before capture (the capturing click itself).
+    let lmb = locked.0 && mouse.pressed(MouseButton::Left) && !*lmb_suppressed;
     let rmb = mouse.pressed(MouseButton::Right);
     for (hand, mut tf, mut state) in &mut hands {
         let offset = match hand.0 {
