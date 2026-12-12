@@ -48,6 +48,10 @@ Forge builds on [Bevy 0.19](https://bevyengine.org) (ECS, PBR renderer, glTF, au
 | Rust (`games/<game>/src`, `crates/**`) | wasm rebuilds, then the new build is hot-swapped into the live XR session; your position is kept | rebuild time + <1 s |
 | `web/forge.js`, `web/index.html` (engine runtime) | page reload (you'll leave VR) | — |
 
+During a code swap the game fades into a head-tracked **transition space** (starfield, glowing grid, spinning
+portal; drawn by `web/transition.js` in raw WebGL so it needs no running game), holds there while the new build
+boots and its level loads, then fades into the new build. On the desktop it's a full-page overlay.
+
 The XR session survives a code swap because the new build renders into the same canvas/WebGL context that the
 headset layer is bound to. Game state other than your position is reset (the level reloads), like a fresh run.
 Build errors print in the terminal and the page keeps running the last good build.

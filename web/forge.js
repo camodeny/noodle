@@ -5,6 +5,8 @@
 //            -> Bevy renders both eyes side by side into the canvas
 //            -> blit the canvas into the XRWebGLLayer framebuffer.
 
+import { createTransitionRenderer, anchorFromPose, Transition } from './transition.js';
+
 const VIEW_STRIDE = 27;
 const HAND_STRIDE = 24;
 
@@ -21,7 +23,12 @@ export async function loadGame(url) {
 }
 
 export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9, dev = false }) {
-  const state = { session: null, refSpace: null, gl: null, ready: false, swapping: false };
+  const state = {
+    session: null, refSpace: null, gl: null, ready: false,
+    swapping: false, appAlive: true, transition: null, readyFrames: 0,
+  };
+  let transitionRenderer = null;
+  const overlay = makeFlatOverlay();
   const data = new Float32Array(3 + 2 * VIEW_STRIDE + 7 + 2 * HAND_STRIDE);
   const empty = new Float32Array(0);
   const setStatus = (msg) => ui.status && (ui.status.textContent = msg);
@@ -67,8 +74,11 @@ export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9, dev = f
   // ---- flat loop ---------------------------------------------------------
   const flatLoop = () => {
     if (state.session) return;
-    if (state.swapping) return requestAnimationFrame(flatLoop);
-    const ready = wasm.forge_frame(empty);
+    const ready = state.appAlive ? wasm.forge_frame(empty) : false;
+    if (ready) state.readyFrames++;
+    const tr = state.transition;
+    overlay.show(tr ? tr.alpha() : 0);
+    if (tr?.done) state.transition = null;
     if (ready && !state.ready) {
       state.ready = true;
       setStatus('');
@@ -180,15 +190,33 @@ export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9, dev = f
       }
     }
 
-    // During a code hot-swap, or while the new build's renderer starts, skip the frame
-    // (the headset keeps showing the last one) instead of copying a stale canvas.
-    if (state.swapping || !wasm.forge_frame(data)) return;
+    const tr = state.transition;
+    const rendered = state.appAlive ? wasm.forge_frame(data) : false;
+    if (rendered) state.readyFrames++;
 
     // Compositor bridge: copy what Bevy drew into the XR layer.
-    const gl = state.gl;
     // Emulators (and some runtimes) hand back the canvas itself (null framebuffer): nothing to copy.
-    if (layer.framebuffer) blit(gl, layer.framebuffer, fbW, fbH);
-    sendHaptics(gamepads);
+    const gl = state.gl;
+    if (rendered && !tr?.hidesGame && layer.framebuffer) blit(gl, layer.framebuffer, fbW, fbH);
+
+    // Transition space (live code swaps): drawn by JS, head-tracked, over or instead of the game.
+    if (tr) {
+      transitionRenderer ??= createTransitionRenderer(gl);
+      tr.anchor ??= anchorFromPose(pose.transform);
+      transitionRenderer.draw({
+        framebuffer: layer.framebuffer,
+        alpha: tr.alpha(),
+        time: time / 1000,
+        anchor: tr.anchor,
+        views: pose.views.slice(0, views).map((v) => ({
+          viewMatrix: v.transform.matrix,
+          projection: v.projectionMatrix,
+          viewport: layer.getViewport(v),
+        })),
+      });
+      if (tr.done) state.transition = null;
+    }
+    if (rendered) sendHaptics(gamepads);
   }
 
   function blit(gl, target, fbW, fbH) {
@@ -214,25 +242,44 @@ export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9, dev = f
   // ---- live updates (dev server) ----------------------------------------
   // Swap in a freshly compiled game without leaving VR: the new build renders into the
   // same canvas / WebGL context, which the XR layer is bound to, so the session survives.
+  const waitFor = (cond, timeoutMs) =>
+    new Promise((resolve) => {
+      const t0 = performance.now();
+      const tick = () => (cond() || performance.now() - t0 > timeoutMs ? resolve() : setTimeout(tick, 30));
+      tick();
+    });
+
   async function swapCode(url) {
     if (state.swapping) return;
-    const t0 = performance.now();
     state.swapping = true;
+    const t0 = performance.now();
+    const tr = (state.transition = new Transition());
     try {
+      // 1. Fade the old game into the transition space.
+      await tr.opaque();
+      // 2. Swap builds behind it; the space keeps rendering (and head-tracking) meanwhile.
       const snapshot = wasm.forge_snapshot?.() ?? [];
+      state.appAlive = false;
       wasm.forge_shutdown?.();
       const next = await loadGame(url);
       next.forge_set_xr(!!state.session);
       if (snapshot.length) next.forge_restore(snapshot);
       wasm = next;
+      state.readyFrames = 0;
+      state.appAlive = true;
       if (!state.session) resize();
       wasm.forge_pointer_lock(document.pointerLockElement === canvas);
+      // 3. Let the renderer start and the level load, then fade into the new build.
+      await waitFor(() => state.readyFrames >= 30, 15000);
+      tr.reveal();
+      await tr.finished();
       console.info(`forge: code swapped in ${Math.round(performance.now() - t0)} ms`);
       window.__swaps = (window.__swaps ?? 0) + 1;
       flash('Code updated');
     } catch (e) {
+      // The old build is gone; stay in the transition space and show the error.
       console.error('forge: code swap failed', e);
-      flash('Code swap failed, see console', true);
+      flash('Code swap failed, see console (fix and save to retry)', true);
     } finally {
       state.swapping = false;
     }
@@ -283,4 +330,30 @@ export async function installEmulator({ devUI = false } = {}) {
   }
   window.forgeXrDevice = device;
   return device;
+}
+
+/// Desktop-mode version of the transition space: a full-page overlay.
+function makeFlatOverlay() {
+  const style = document.createElement('style');
+  style.textContent = `
+    #forge-transition { position: fixed; inset: 0; z-index: 4; pointer-events: none; opacity: 0; display: none;
+      background: radial-gradient(ellipse at 50% 55%, #2a1630 0%, #0b0d1a 55%, #04050b 100%);
+      place-items: center; }
+    #forge-transition .ring { width: 26vmin; height: 26vmin; border-radius: 50%;
+      border: 0.6vmin dashed #73e6ff; box-shadow: 0 0 4vmin #3fb7ff88, inset 0 0 4vmin #3fb7ff55;
+      animation: forge-spin 2.4s linear infinite; }
+    #forge-transition .label { position: absolute; top: calc(50% + 17vmin); width: 100%; text-align: center;
+      color: #ffb38a; font: 600 14px system-ui, sans-serif; letter-spacing: 0.2em; text-transform: uppercase; }
+    @keyframes forge-spin { to { transform: rotate(360deg); } }`;
+  document.head.appendChild(style);
+  const el = document.createElement('div');
+  el.id = 'forge-transition';
+  el.innerHTML = '<div class="ring"></div><div class="label">Reforging</div>';
+  document.body.appendChild(el);
+  return {
+    show(alpha) {
+      el.style.display = alpha > 0.001 ? 'grid' : 'none';
+      el.style.opacity = String(alpha);
+    },
+  };
 }

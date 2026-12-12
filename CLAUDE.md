@@ -32,7 +32,8 @@ Check dependency source in `~/.cargo/registry/src/*/<crate>-<ver>` instead of gu
 `tools/devserver.mjs` (started by `./forge web <game>`): serves dist/<game> with no-store, SSE at `/__forge/events`
 (`asset`, `code`, `building`, `build-error`, `page`), current build at `/__forge/dev.json`. Code rebuilds go to
 `dist/<game>/pkg/v<N>/`; forge.js `swapCode()` calls `forge_snapshot` → `forge_shutdown` → loads the new module →
-`forge_restore` (applied by `apply_restore` after Startup). Test: `tools/webtest/livetest.mjs` (step files drive edits).
+`forge_restore` (applied by `apply_restore` after Startup). The swap is wrapped in a `Transition` (web/transition.js):
+out → hold (JS-drawn space, saves/restores all GL state it touches) → in once the new build has rendered 30 frames. Test: `tools/webtest/livetest.mjs` (step files drive edits).
 
 ## Gotchas
 - Changing cargo profile/config flags triggers a full rebuild (~5 min). Release web builds use fat LTO and take a long time.

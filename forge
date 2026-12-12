@@ -33,7 +33,7 @@ build_web() {
     echo "==> wasm-opt -Oz"
     wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/pkg/game_bg.wasm" "$out/pkg/game_bg.wasm"
   fi
-  cp "$ROOT/web/index.html" "$ROOT/web/forge.js" "$out/"
+  cp "$ROOT/web/"*.html "$ROOT/web/"*.js "$out/"
   [[ -d "$ROOT/games/$game/assets" ]] && cp -R "$ROOT/games/$game/assets" "$out/assets"
   sed -i.bak "s#<title>Forge</title>#<title>$game · Forge</title>#" "$out/index.html" && rm "$out/index.html.bak"
   echo "==> built $out ($(du -sh "$out/pkg/game_bg.wasm" | cut -f1) wasm)"

@@ -35,7 +35,24 @@ for (let n = 1; n <= 2; n++) {
   const kind = fs.readFileSync(`${out}.step${n}`, 'utf8').trim();
   const t0 = Date.now();
   if (kind === 'code') {
-    await page.waitForFunction(() => window.__swaps > 0, { timeout: 600000, polling: 250 }).catch(() => {});
+    // Film the transition: screenshot whenever the phase changes (plus a few mid-hold).
+    let k = 0, last = '';
+    const deadline = Date.now() + 600000;
+    while (Date.now() < deadline) {
+      const st = await page.evaluate(() => ({
+        phase: window.forge.state.transition?.phase ?? 'none',
+        swaps: window.__swaps ?? 0,
+        alive: !!window.forge.state.session,
+      }));
+      if (st.swaps > 0) break;
+      if (st.phase !== 'none' && (st.phase !== last || k % 4 === 0)) {
+        await page.screenshot({ path: `${out}-t${k}-${st.phase}.png` });
+        say(`transition ${st.phase}, XR alive: ${st.alive}`);
+      }
+      if (st.phase !== 'none') k++;
+      last = st.phase;
+      await new Promise((r) => setTimeout(r, 150));
+    }
   }
   await new Promise((r) => setTimeout(r, kind === 'code' ? 2500 : 1500));
   await page.screenshot({ path: `${out}-${n}.png` });
