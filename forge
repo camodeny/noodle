@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Forge CLI. Usage: ./forge <command> [game] [flags]
 #
-#   web <game> [--release] [--port N]   Build for the browser (WebXR) and serve it
+#   web <game> [--release] [--port N]   Build for the browser (WebXR) and serve it with live updates
 #   build-web <game> [--release]        Build for the browser into dist/<game>
 #   run <game> [--dev]                  Run natively (OpenXR, or desktop simulator)
 #   release <game>                      Max-perf native build -> dist/native/<game>
@@ -45,9 +45,12 @@ case "$cmd" in
     port=8080; args=()
     while [[ $# -gt 0 ]]; do case "$1" in --port) port="$2"; shift 2;; *) args+=("$1"); shift;; esac; done
     build_web "$game" "${args[@]+"${args[@]}"}"
-    echo "==> serving http://localhost:$port  (add ?emulate to test VR without a headset)"
-    echo "    Quest over USB: adb reverse tcp:$port tcp:$port, then open http://localhost:$port in the Quest browser"
-    cd "$ROOT/dist/$game" && exec python3 -m http.server "$port"
+    if [[ " ${args[*]-} " == *" --release "* ]] || ! command -v node >/dev/null; then
+      echo "==> serving http://localhost:$port  (static; add ?emulate to test VR without a headset)"
+      cd "$ROOT/dist/$game" && exec python3 -m http.server "$port"
+    fi
+    # Dev: live updates. Edit assets or Rust and the page updates in place, even inside VR.
+    exec node "$ROOT/tools/devserver.mjs" "$game" --port "$port"
     ;;
   build-web)
     need_game "${1:-}"; game="$1"; shift; build_web "$game" "$@" ;;

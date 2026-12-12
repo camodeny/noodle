@@ -56,6 +56,11 @@ pub fn is_flat(mode: Res<XrMode>) -> bool {
     *mode == XrMode::Flat
 }
 
+/// Present when the rig pose was restored (e.g. after a live code reload), so scenes
+/// don't teleport the player back to their spawn point.
+#[derive(Resource, Default)]
+pub struct KeepRigPose;
+
 /// The tracking-space origin. Move it for locomotion.
 #[derive(Component, Default)]
 #[require(Transform, Visibility)]

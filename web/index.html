@@ -24,18 +24,15 @@
   <div id="status"></div>
   <div class="bar"><button id="vr" disabled>Checking VR…</button></div>
   <script type="module">
-    import { startForge, installEmulator } from './forge.js';
+    import { startForge, installEmulator, loadGame } from './forge.js';
     const params = new URLSearchParams(location.search);
     if (params.has('emulate')) await installEmulator({ devUI: params.get('emulate') === 'ui' });
-    const wasm = await import('./pkg/game.js');
-    try {
-      await wasm.default();
-    } catch (e) {
-      // Bevy apps may throw a control-flow exception from main on the web; that's fine.
-      if (!String(e).includes('Using exceptions for control flow')) throw e;
-    }
-    const forge = await startForge({
+    // The dev server (./forge web) serves /__forge/dev.json with the current build; static hosting doesn't.
+    const dev = await fetch('/__forge/dev.json', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    const wasm = await loadGame(dev?.url ?? './pkg/game.js');
+    window.forge = await startForge({
       wasm,
+      dev: !!dev,
       canvas: document.getElementById('forge-canvas'),
       xrScale: Number(params.get('scale') ?? 0.9),
       ui: {
@@ -45,7 +42,6 @@
         loading: document.getElementById('loading'),
       },
     });
-    window.forge = { ...forge, wasm };
   </script>
 </body>
 </html>

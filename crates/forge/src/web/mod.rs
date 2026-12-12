@@ -60,10 +60,36 @@ struct Shared {
     size: Option<(u32, u32, f32)>,
     pointer_locked: bool,
     haptics: Vec<f32>,
+    reloads: Vec<String>,
+    restore: Option<Vec<f32>>,
 }
 
 thread_local! {
     static SHARED: RefCell<Shared> = RefCell::new(Shared::default());
+}
+
+/// Player state from the previous build, waiting for the rig to exist.
+#[derive(Resource)]
+struct PendingRestore(Vec<f32>);
+
+fn apply_restore(
+    mut commands: Commands,
+    pending: Option<Res<PendingRestore>>,
+    mut rig: Query<&mut Transform, With<XrRig>>,
+    mut sim: ResMut<crate::flat::FlatSim>,
+) {
+    let Some(pending) = pending else { return };
+    let Ok(mut tf) = rig.single_mut() else { return };
+    let r = &pending.0;
+    if r.len() >= 7 {
+        tf.translation = Vec3::new(r[0], r[1], r[2]);
+        tf.rotation = Quat::from_xyzw(r[3], r[4], r[5], r[6]).normalize();
+    }
+    if r.len() >= 9 {
+        sim.yaw = r[7];
+        sim.pitch = r[8];
+    }
+    commands.remove_resource::<PendingRestore>();
 }
 
 /// Rendered frame data from JS for this tick.
@@ -83,6 +109,7 @@ impl Plugin for WebPlugin {
                 PreUpdate,
                 apply_xr_frame.in_set(XrSystems::Sync).run_if(is_immersive),
             )
+            .add_systems(PreUpdate, apply_restore.before(XrSystems::Sync))
             .add_systems(Update, toggle_eyes)
             .add_systems(Last, collect_haptics);
     }
@@ -176,10 +203,28 @@ fn step(app: &mut App, xr: &[f32]) -> bool {
         app.finish();
         app.cleanup();
     }
-    let (inputs, xr_active, size, locked) = SHARED.with(|s| {
+    let (inputs, xr_active, size, locked, reloads, restore) = SHARED.with(|s| {
         let mut s = s.borrow_mut();
-        (std::mem::take(&mut s.input), s.xr_active, s.size.take(), s.pointer_locked)
+        (
+            std::mem::take(&mut s.input),
+            s.xr_active,
+            s.size.take(),
+            s.pointer_locked,
+            std::mem::take(&mut s.reloads),
+            s.restore.take(),
+        )
     });
+    // Live reload: re-fetch changed assets; scenes rebuild themselves on `AssetEvent::Modified`.
+    for path in reloads {
+        info!("forge: live reload {path}");
+        app.world().resource::<AssetServer>().reload(path);
+    }
+    if let Some(r) = restore {
+        // Applied by `apply_restore` once Startup has spawned the rig.
+        let world = app.world_mut();
+        world.insert_resource(KeepRigPose);
+        world.insert_resource(PendingRestore(r));
+    }
     let world = app.world_mut();
     let Some(window) = world
         .query_filtered::<Entity, With<PrimaryWindow>>()
@@ -264,6 +309,43 @@ fn set_size(world: &mut World, window: Entity, w: u32, h: u32, dpr: f32) {
             win.resolution.set_physical_resolution(w.max(1), h.max(1));
         }
     }
+}
+
+/// Live reload: re-fetch an asset (path relative to `assets/`).
+#[wasm_bindgen]
+pub fn forge_reload_asset(path: String) {
+    SHARED.with(|s| s.borrow_mut().reloads.push(path));
+}
+
+/// Player state to carry across a code hot-swap: rig pos (3) + rot (4) + flat yaw/pitch (2).
+#[wasm_bindgen]
+pub fn forge_snapshot() -> Vec<f32> {
+    SHARED.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(app) = s.app.as_mut() else { return Vec::new() };
+        let world = app.world_mut();
+        let Some(tf) = world.query_filtered::<&Transform, With<XrRig>>().iter(world).next().copied() else {
+            return Vec::new();
+        };
+        let sim = world.get_resource::<crate::flat::FlatSim>();
+        let (yaw, pitch) = sim.map(|s| (s.yaw, s.pitch)).unwrap_or_default();
+        let (t, r) = (tf.translation, tf.rotation);
+        vec![t.x, t.y, t.z, r.x, r.y, r.z, r.w, yaw, pitch]
+    })
+}
+
+/// Apply a [`forge_snapshot`] from the previous build once this one is running.
+#[wasm_bindgen]
+pub fn forge_restore(snapshot: Vec<f32>) {
+    SHARED.with(|s| s.borrow_mut().restore = Some(snapshot));
+}
+
+/// Drop the app and its GPU resources (before a code hot-swap). The WebGL context survives,
+/// so the next build can render into the same canvas and the XR session stays alive.
+#[wasm_bindgen]
+pub fn forge_shutdown() {
+    let app = SHARED.with(|s| s.borrow_mut().app.take());
+    drop(app);
 }
 
 #[wasm_bindgen]

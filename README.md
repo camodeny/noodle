@@ -38,6 +38,20 @@ Forge builds on [Bevy 0.19](https://bevyengine.org) (ECS, PBR renderer, glTF, au
 ./forge new mygame           # scaffold games/mygame
 ```
 
+### Live updates in VR
+
+`./forge web <game>` runs a dev server that pushes changes into the running page, even while you're in VR:
+
+| You change | What happens | Typical time |
+|---|---|---|
+| `games/<game>/assets/**` (levels, textures, models, audio) | that asset re-loads in place; scenes rebuild | ~1 s |
+| Rust (`games/<game>/src`, `crates/**`) | wasm rebuilds, then the new build is hot-swapped into the live XR session; your position is kept | rebuild time + <1 s |
+| `web/forge.js`, `web/index.html` (engine runtime) | page reload (you'll leave VR) | — |
+
+The XR session survives a code swap because the new build renders into the same canvas/WebGL context that the
+headset layer is bound to. Game state other than your position is reset (the level reloads), like a fresh run.
+Build errors print in the terminal and the page keeps running the last good build.
+
 **On a Quest, from the browser:** run `./forge web sandbox`, connect the headset over USB, run `adb reverse tcp:8080 tcp:8080`, then open `http://localhost:8080` in the Quest Browser and press **Enter VR**. For wireless, serve over HTTPS, since WebXR needs a secure context.
 
 **Quest native:** see the one-time setup at the top of [`tools/quest.sh`](tools/quest.sh) (Android NDK, `cargo-apk`, the Khronos OpenXR loader).

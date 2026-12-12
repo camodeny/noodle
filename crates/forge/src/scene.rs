@@ -177,6 +177,7 @@ fn rebuild_scenes(
     roots: Query<(Entity, &SceneRoot, Option<&Children>)>,
     added: Query<Entity, Added<SceneRoot>>,
     mut built: Local<bevy::platform::collections::HashSet<Entity>>,
+    keep_rig: Option<Res<crate::xr::KeepRigPose>>,
     mut rig: Query<&mut Transform, With<crate::xr::XrRig>>,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
@@ -213,6 +214,7 @@ fn rebuild_scenes(
             ambient.brightness = a;
         }
         if fresh
+            && keep_rig.is_none()
             && let Some((x, y, z)) = scene.spawn
             && let Ok(mut rig) = rig.single_mut()
         {

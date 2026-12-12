@@ -8,8 +8,20 @@
 const VIEW_STRIDE = 27;
 const HAND_STRIDE = 24;
 
-export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9 }) {
-  const state = { session: null, refSpace: null, gl: null, ready: false };
+/// Load a wasm-bindgen game module and run its `main` (which builds the Bevy app).
+export async function loadGame(url) {
+  const mod = await import(url);
+  try {
+    await mod.default();
+  } catch (e) {
+    // Bevy apps may throw a control-flow exception from main on the web; that's fine.
+    if (!String(e).includes('Using exceptions for control flow')) throw e;
+  }
+  return mod;
+}
+
+export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9, dev = false }) {
+  const state = { session: null, refSpace: null, gl: null, ready: false, swapping: false };
   const data = new Float32Array(3 + 2 * VIEW_STRIDE + 7 + 2 * HAND_STRIDE);
   const empty = new Float32Array(0);
   const setStatus = (msg) => ui.status && (ui.status.textContent = msg);
@@ -55,6 +67,7 @@ export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9 }) {
   // ---- flat loop ---------------------------------------------------------
   const flatLoop = () => {
     if (state.session) return;
+    if (state.swapping) return requestAnimationFrame(flatLoop);
     const ready = wasm.forge_frame(empty);
     if (ready && !state.ready) {
       state.ready = true;
@@ -167,7 +180,9 @@ export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9 }) {
       }
     }
 
-    wasm.forge_frame(data);
+    // During a code hot-swap, or while the new build's renderer starts, skip the frame
+    // (the headset keeps showing the last one) instead of copying a stale canvas.
+    if (state.swapping || !wasm.forge_frame(data)) return;
 
     // Compositor bridge: copy what Bevy drew into the XR layer.
     const gl = state.gl;
@@ -196,7 +211,63 @@ export async function startForge({ wasm, canvas, ui = {}, xrScale = 0.9 }) {
     }
   }
 
-  return { enterVR, state };
+  // ---- live updates (dev server) ----------------------------------------
+  // Swap in a freshly compiled game without leaving VR: the new build renders into the
+  // same canvas / WebGL context, which the XR layer is bound to, so the session survives.
+  async function swapCode(url) {
+    if (state.swapping) return;
+    const t0 = performance.now();
+    state.swapping = true;
+    try {
+      const snapshot = wasm.forge_snapshot?.() ?? [];
+      wasm.forge_shutdown?.();
+      const next = await loadGame(url);
+      next.forge_set_xr(!!state.session);
+      if (snapshot.length) next.forge_restore(snapshot);
+      wasm = next;
+      if (!state.session) resize();
+      wasm.forge_pointer_lock(document.pointerLockElement === canvas);
+      console.info(`forge: code swapped in ${Math.round(performance.now() - t0)} ms`);
+      window.__swaps = (window.__swaps ?? 0) + 1;
+      flash('Code updated');
+    } catch (e) {
+      console.error('forge: code swap failed', e);
+      flash('Code swap failed, see console', true);
+    } finally {
+      state.swapping = false;
+    }
+  }
+
+  let flashTimer;
+  function flash(msg, error = false) {
+    setStatus(msg);
+    if (ui.status) ui.status.style.color = error ? '#ff6b6b' : '';
+    clearTimeout(flashTimer);
+    if (!error) flashTimer = setTimeout(() => setStatus(''), 2000);
+  }
+
+  if (dev && 'EventSource' in window) {
+    const events = new EventSource('/__forge/events');
+    events.addEventListener('asset', (e) => {
+      const { path } = JSON.parse(e.data);
+      wasm.forge_reload_asset(path);
+      flash(`Reloaded ${path}`);
+    });
+    events.addEventListener('code', (e) => swapCode(JSON.parse(e.data).url));
+    events.addEventListener('building', () => flash('Building…'));
+    events.addEventListener('build-error', (e) => {
+      const { message } = JSON.parse(e.data);
+      console.error('forge: build failed\n' + message);
+      flash('Build failed, see the terminal', true);
+    });
+    // Engine runtime (this file / index.html) changed: needs a real page reload.
+    events.addEventListener('page', () => {
+      if (state.session) flash('forge.js changed: exit VR and reload to apply', true);
+      else location.reload();
+    });
+  }
+
+  return { enterVR, state, swapCode, get wasm() { return wasm; } };
 }
 
 /// Install Meta's Immersive Web Emulation Runtime so VR can be tested on a desktop browser.

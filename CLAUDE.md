@@ -28,6 +28,12 @@ Check dependency source in `~/.cargo/registry/src/*/<crate>-<ver>` instead of gu
   `cd tools/webtest && npm i && node webtest.mjs "http://localhost:8765/?emulate&stereo" /tmp/web vr`
   (IWER emulates a Quest 3; headless Chrome renders offscreen so these screenshots work even when the display sleeps).
 
+## Live updates (web dev server)
+`tools/devserver.mjs` (started by `./forge web <game>`): serves dist/<game> with no-store, SSE at `/__forge/events`
+(`asset`, `code`, `building`, `build-error`, `page`), current build at `/__forge/dev.json`. Code rebuilds go to
+`dist/<game>/pkg/v<N>/`; forge.js `swapCode()` calls `forge_snapshot` → `forge_shutdown` → loads the new module →
+`forge_restore` (applied by `apply_restore` after Startup). Test: `tools/webtest/livetest.mjs` (step files drive edits).
+
 ## Gotchas
 - Changing cargo profile/config flags triggers a full rebuild (~5 min). Release web builds use fat LTO and take a long time.
 - `bevy::tasks::tick_global_task_pools_on_main_thread` doesn't exist on wasm; async work runs on the browser microtask queue.
