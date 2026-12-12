@@ -33,6 +33,7 @@ impl Plugin for DevToolsPlugin {
         #[cfg(not(target_family = "wasm"))]
         if let Ok(script) = std::env::var("FORGE_SCRIPT") {
             let steps = parse_script(&script);
+            app.add_systems(Last, log_interactions);
             app.add_systems(PreUpdate, run_script(steps).after(bevy::input::InputSystems).before(crate::xr::XrSystems::Sync));
         }
         #[cfg(not(target_family = "wasm"))]
@@ -121,10 +122,13 @@ fn run_script(
     ResMut<ButtonInput<KeyCode>>,
     Query<&mut Transform, With<crate::xr::XrRig>>,
     MessageWriter<AppExit>,
+    ResMut<crate::flat::PointerLocked>,
 ) {
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
-    move |mut commands, mut frame, mut sim, mut mouse, mut keys, mut rig, mut exit| {
+    move |mut commands, mut frame, mut sim, mut mouse, mut keys, mut rig, mut exit, mut locked| {
         *frame += 1;
+        // Scripts act as if the mouse were captured.
+        locked.0 = true;
         for (_, name, arg) in steps.iter().filter(|(f, ..)| *f == *frame) {
             info!("forge script @{}: {name}={arg}", *frame);
             let on = arg == "1";
@@ -161,5 +165,29 @@ fn run_script(
                 _ => warn!("forge script: unknown command {name}"),
             }
         }
+    }
+}
+
+/// In scripted runs, log interaction events so tests can assert on them without screenshots.
+#[cfg(not(target_family = "wasm"))]
+fn log_interactions(
+    mut grabbed: MessageReader<crate::interact::Grabbed>,
+    mut released: MessageReader<crate::interact::Released>,
+    mut activated: MessageReader<crate::interact::Activated>,
+    mut clicked: MessageReader<crate::interact::Clicked>,
+    names: Query<&Name>,
+) {
+    let name = |e: Entity| names.get(e).map(|n| n.as_str().to_string()).unwrap_or_else(|_| format!("{e}"));
+    for e in grabbed.read() {
+        info!("forge event: grabbed {} ({:?})", name(e.entity), e.side);
+    }
+    for e in released.read() {
+        info!("forge event: released {} ({:?}) v={:.2}", name(e.entity), e.side, e.velocity.length());
+    }
+    for e in activated.read() {
+        info!("forge event: activated {} ({:?})", name(e.entity), e.side);
+    }
+    for e in clicked.read() {
+        info!("forge event: clicked {} ({:?})", name(e.entity), e.side);
     }
 }

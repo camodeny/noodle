@@ -40,9 +40,11 @@ pub use bevy;
 
 pub mod prelude {
     pub use crate::flat::{FlatCamera, FlatSim};
-    pub use crate::interact::{Activated, Grabbable, Grabbed, HandFocus, Held, InteractSettings, Released};
+    pub use crate::interact::{
+        Activated, Clicked, Grabbable, Grabbed, HandFocus, Held, InteractSettings, Released, XrClickable,
+    };
     pub use crate::locomotion::Locomotion;
-    pub use crate::scene::{SceneBody, SceneFile, SceneRoot as ForgeSceneRoot, SceneShape};
+    pub use crate::scene::{SceneBody, SceneFile, SceneRoot as ForgeSceneRoot, SceneShape, SceneTag};
     pub use crate::xr::query::XrInput;
     pub use crate::xr::{
         is_flat, is_immersive, HandState, HapticPulse, PoseVelocity, Side, XrHand, XrHead, XrMode, XrPointer, XrRig,

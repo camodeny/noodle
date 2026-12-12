@@ -196,7 +196,13 @@ pub fn spawn_rig(
         Err(_) => commands.spawn((XrRig, Name::new("XrRig"))).id(),
     };
     commands.entity(rig).with_children(|rig| {
-        rig.spawn((XrHead, Name::new("XrHead"), Transform::from_xyz(0.0, 1.6, 0.0)));
+        // The head is also the spatial-audio listener (ears ~15 cm apart).
+        rig.spawn((
+            XrHead,
+            Name::new("XrHead"),
+            Transform::from_xyz(0.0, 1.6, 0.0),
+            SpatialListener::new(0.15),
+        ));
         for side in Side::BOTH {
             rig.spawn((
                 XrHand(side),

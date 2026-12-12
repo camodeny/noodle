@@ -60,6 +60,18 @@ pub struct Released {
     pub velocity: Vec3,
 }
 
+/// Marks an entity with a collider as a pointer-clickable button (menus, switches, UI panels).
+#[derive(Component, Clone, Debug, Default, Reflect)]
+pub struct XrClickable;
+
+/// A hand's pointer clicked an [`XrClickable`] with the trigger.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct Clicked {
+    pub entity: Entity,
+    pub side: Side,
+    pub point: Vec3,
+}
+
 /// Trigger pressed while holding something (fire the gun, light the torch...).
 #[derive(Message, Clone, Copy, Debug)]
 pub struct Activated {
@@ -97,8 +109,10 @@ impl Plugin for InteractPlugin {
             .add_message::<Grabbed>()
             .add_message::<Released>()
             .add_message::<Activated>()
+            .add_message::<Clicked>()
+            .register_type::<XrClickable>()
             .add_observer(add_focus)
-            .add_systems(Update, (update_focus, grab_release).chain())
+            .add_systems(Update, (update_focus, grab_release, click).chain())
             .add_systems(FixedUpdate, drive_held)
             .add_systems(PostUpdate, draw_interaction_gizmos.after(TransformSystems::Propagate));
     }
@@ -257,6 +271,30 @@ fn grab_release(
     }
 }
 
+fn click(
+    hands: Query<(&XrHand, &HandState, &HandFocus)>,
+    clickable: Query<(), With<XrClickable>>,
+    collider_of: Query<&ColliderOf>,
+    mut clicked: MessageWriter<Clicked>,
+    mut haptics: MessageWriter<HapticPulse>,
+) {
+    for (hand, state, focus) in &hands {
+        if focus.holding.is_some() || !state.trigger.just_pressed() {
+            continue;
+        }
+        let Some((point, body)) = focus.ray_hit else { continue };
+        // Clickable may sit on the collider entity or its body.
+        let target = [body]
+            .into_iter()
+            .chain(collider_of.get(body).ok().map(|c| c.body))
+            .find(|e| clickable.contains(*e));
+        if let Some(entity) = target {
+            clicked.write(Clicked { entity, side: hand.0, point });
+            haptics.write(HapticPulse { side: hand.0, amplitude: 0.25, seconds: 0.02 });
+        }
+    }
+}
+
 fn drive_held(
     time: Res<Time<Fixed>>,
     settings: Res<InteractSettings>,
@@ -290,8 +328,19 @@ fn draw_interaction_gizmos(
     hands: Query<(&XrHand, &HandFocus, &HandState)>,
     pointers: Query<(&XrPointer, &GlobalTransform)>,
     aabbs: Query<&ColliderAabb>,
+    clickable: Query<(), With<XrClickable>>,
 ) {
     for (hand, focus, state) in &hands {
+        if let Some((_, e)) = focus.ray_hit
+            && clickable.contains(e)
+            && let Ok(aabb) = aabbs.get(e)
+        {
+            let c = (aabb.min + aabb.max) * 0.5;
+            gizmos.cube(
+                Transform::from_translation(c).with_scale((aabb.max - aabb.min) * 1.08),
+                Color::srgb(0.4, 0.9, 1.0),
+            );
+        }
         if let Some(target) = focus.hover.filter(|_| focus.holding.is_none())
             && let Ok(aabb) = aabbs.get(target)
         {

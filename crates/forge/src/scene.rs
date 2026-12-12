@@ -14,6 +14,7 @@
 //! ```
 
 use crate::interact::Grabbable;
+pub use SceneRoot as ForgeSceneRoot;
 use avian3d::prelude::*;
 use bevy::asset::{AssetLoader, LoadContext, io::Reader};
 use bevy::prelude::*;
@@ -66,6 +67,9 @@ pub struct SceneEntity {
     pub mass: Option<f32>,
     #[serde(default)]
     pub grabbable: bool,
+    /// Pointer + trigger sends a `Clicked` message.
+    #[serde(default)]
+    pub clickable: bool,
     #[serde(default)]
     pub restitution: Option<f32>,
     #[serde(default)]
@@ -328,5 +332,8 @@ fn spawn_entity(
     }
     if e.grabbable {
         ec.insert(Grabbable::default());
+    }
+    if e.clickable {
+        ec.insert(crate::interact::XrClickable);
     }
 }

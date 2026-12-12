@@ -4,7 +4,7 @@ use forge::prelude::*;
 
 pub fn main() -> AppExit {
     let mut app = forge::app(ForgeSettings::new("Forge Sandbox"));
-    app.add_systems(Startup, setup).add_systems(Update, blaster);
+    app.add_systems(Startup, setup).add_systems(Update, (blaster, reset_button));
     forge::run(app)
 }
 
@@ -16,7 +16,7 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>) {
 fn blaster(
     mut commands: Commands,
     mut activated: MessageReader<Activated>,
-    tags: Query<(&forge::scene::SceneTag, &GlobalTransform)>,
+    tags: Query<(&SceneTag, &GlobalTransform)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut haptics: MessageWriter<HapticPulse>,
@@ -42,5 +42,27 @@ fn blaster(
             Grabbable::default(),
         ));
         haptics.write(HapticPulse { side: ev.side, amplitude: 0.8, seconds: 0.06 });
+    }
+}
+
+/// Clicking anything tagged "reset" rebuilds the level from its scene file.
+fn reset_button(
+    mut commands: Commands,
+    mut clicked: MessageReader<Clicked>,
+    tags: Query<&SceneTag>,
+    roots: Query<(Entity, &ForgeSceneRoot)>,
+    stray: Query<Entity, (With<RigidBody>, Without<ChildOf>)>,
+) {
+    for ev in clicked.read() {
+        if tags.get(ev.entity).is_ok_and(|t| t.0 == "reset") {
+            for (e, root) in &roots {
+                let root = root.clone();
+                commands.entity(e).remove::<ForgeSceneRoot>().insert(root);
+            }
+            // Blaster balls etc. aren't part of the scene.
+            for e in &stray {
+                commands.entity(e).despawn();
+            }
+        }
     }
 }
