@@ -40,6 +40,7 @@ pub struct OpenXrBackendPlugin;
 
 impl Plugin for OpenXrBackendPlugin {
     fn build(&self, app: &mut App) {
+        app.add_plugins(bevy_mod_xr::hand_debug_gizmos::HandGizmosPlugin);
         app.add_systems(Startup, create_actions.run_if(openxr_session_available))
             .add_systems(OxrSendActionBindings, suggest_bindings)
             .add_systems(XrSessionCreated, (attach_actions, create_spaces))
@@ -56,6 +57,10 @@ impl Plugin for OpenXrBackendPlugin {
                         .in_set(XrSystems::Sync)
                         .run_if(openxr_session_running),
                     send_haptics.run_if(openxr_session_running),
+                    hand_tracking_input
+                        .after(XrSystems::Sync)
+                        .before(XrSystems::PostSync)
+                        .run_if(openxr_session_running),
                 ),
             )
             .add_systems(First, sync_mode)
@@ -212,6 +217,12 @@ fn read_actions(
     let Some(a) = actions else { return };
     for (hand, mut state, flags) in &mut hands {
         let path = a.paths[hand.0.index()];
+        state.tracked = a.grip.is_active(&session, path).unwrap_or(false)
+            && flags.is_some_and(|f| f.position_tracked || f.rotation_tracked);
+        if !state.tracked {
+            // No controller: leave buttons to hand tracking (see `hand_tracking_input`).
+            continue;
+        }
         let f32_of = |act: &xr::Action<f32>| act.state(&session, path).map(|s| s.current_state).unwrap_or(0.0);
         let bool_of = |act: &xr::Action<bool>| act.state(&session, path).map(|s| s.current_state).unwrap_or(false);
         state.trigger.set(f32_of(&a.trigger));
@@ -225,8 +236,6 @@ fn read_actions(
         state.primary.set(bool_of(&a.primary));
         state.secondary.set(bool_of(&a.secondary));
         state.menu.set(bool_of(&a.menu));
-        state.tracked = a.grip.is_active(&session, path).unwrap_or(false)
-            && flags.is_some_and(|f| f.position_tracked || f.rotation_tracked);
     }
 }
 
@@ -283,6 +292,56 @@ fn sync_mode(
             } else {
                 PresentMode::AutoVsync
             };
+        }
+    }
+}
+
+/// With controllers put down, tracked hands drive the same `HandState`:
+/// pinch (thumb tip to index tip) acts as trigger and grab, and the palm is the grip pose.
+#[allow(clippy::type_complexity)]
+fn hand_tracking_input(
+    bones: Query<(
+        &bevy_mod_xr::hands::HandBone,
+        &Transform,
+        &XrSpaceLocationFlags,
+        Has<bevy_mod_xr::hands::LeftHand>,
+    ), (Without<XrHand>, Without<XrPointer>)>,
+    mut hands: Query<(&XrHand, &mut Transform, &mut HandState), Without<XrPointer>>,
+    mut pointers: Query<(&XrPointer, &mut Transform), Without<XrHand>>,
+) {
+    use bevy_mod_xr::hands::HandBone;
+    for (hand, mut tf, mut state) in &mut hands {
+        if state.tracked {
+            continue; // a controller is in this hand
+        }
+        let left = hand.0 == Side::Left;
+        let find = |b: HandBone| {
+            bones
+                .iter()
+                .find(|(bone, _, flags, is_left)| **bone as u8 == b as u8 && *is_left == left && flags.position_tracked)
+                .map(|(_, t, _, _)| *t)
+        };
+        let (Some(palm), Some(thumb), Some(index), Some(index_base)) = (
+            find(HandBone::Palm),
+            find(HandBone::ThumbTip),
+            find(HandBone::IndexTip),
+            find(HandBone::IndexProximal),
+        ) else {
+            // Neither controller nor hand: release everything so nothing stays stuck.
+            state.trigger.set(0.0);
+            state.squeeze.set(0.0);
+            state.stick = Vec2::ZERO;
+            continue;
+        };
+        let d = thumb.translation.distance(index.translation);
+        let pinch = 1.0 - ((d - 0.015) / 0.03).clamp(0.0, 1.0);
+        *tf = palm;
+        state.tracked = true;
+        state.trigger.set(pinch);
+        state.squeeze.set(pinch);
+        if let Some((_, mut ptf)) = pointers.iter_mut().find(|(p, _)| p.0 == hand.0) {
+            let dir = (index_base.translation - palm.translation).normalize_or(*palm.forward());
+            *ptf = Transform::from_translation(index_base.translation).looking_to(dir, *palm.up());
         }
     }
 }
