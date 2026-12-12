@@ -1,0 +1,11 @@
+[package]
+name = "sandbox"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[features]
+dev = ["forge/dev"]
+
+[dependencies]
+forge = { path = "../../crates/forge" }

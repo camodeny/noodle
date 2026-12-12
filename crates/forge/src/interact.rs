@@ -1,0 +1,316 @@
+//! Physics interactions: grab, throw, distance grab, activate.
+//!
+//! Add [`Grabbable`] to any avian rigid body. Hands grab with the grip button:
+//! nearby objects first, otherwise whatever the hand's pointer ray hits.
+//! Held objects are driven by velocity so they still collide with the world,
+//! and on release they inherit the hand's smoothed velocity, so throwing feels right.
+
+use crate::xr::*;
+use avian3d::prelude::*;
+use bevy::prelude::*;
+
+/// Marks a rigid body as something hands can pick up.
+#[derive(Component, Clone, Debug, Reflect)]
+pub struct Grabbable {
+    /// Snap to the hand's grip instead of keeping the grab offset.
+    pub snap: bool,
+    /// Multiplier applied to hand velocity when thrown.
+    pub throw_scale: f32,
+}
+
+impl Default for Grabbable {
+    fn default() -> Self {
+        Self {
+            snap: false,
+            throw_scale: 1.0,
+        }
+    }
+}
+
+/// Present while an object is held.
+#[derive(Component, Clone, Debug)]
+pub struct Held {
+    pub side: Side,
+    /// The entity the object follows (a hand or a pointer).
+    pub grabber: Entity,
+    /// Object pose relative to the grabber.
+    pub offset: Transform,
+}
+
+/// What each hand is pointing at / holding. Lives on the [`XrHand`] entity.
+#[derive(Component, Clone, Debug, Default)]
+pub struct HandFocus {
+    /// Grabbable currently in reach (near or via ray), if any.
+    pub hover: Option<Entity>,
+    pub holding: Option<Entity>,
+    /// Where the pointer ray hit anything, in world space.
+    pub ray_hit: Option<(Vec3, Entity)>,
+}
+
+#[derive(Message, Clone, Copy, Debug)]
+pub struct Grabbed {
+    pub entity: Entity,
+    pub side: Side,
+}
+
+#[derive(Message, Clone, Copy, Debug)]
+pub struct Released {
+    pub entity: Entity,
+    pub side: Side,
+    pub velocity: Vec3,
+}
+
+/// Trigger pressed while holding something (fire the gun, light the torch...).
+#[derive(Message, Clone, Copy, Debug)]
+pub struct Activated {
+    pub entity: Entity,
+    pub side: Side,
+}
+
+#[derive(Resource, Clone, Debug)]
+pub struct InteractSettings {
+    pub near_radius: f32,
+    pub ray_distance: f32,
+    pub max_hold_speed: f32,
+    pub draw_lasers: bool,
+    pub haptics: bool,
+}
+
+impl Default for InteractSettings {
+    fn default() -> Self {
+        Self {
+            near_radius: 0.08,
+            ray_distance: 8.0,
+            max_hold_speed: 40.0,
+            draw_lasers: true,
+            haptics: true,
+        }
+    }
+}
+
+pub struct InteractPlugin;
+
+impl Plugin for InteractPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<InteractSettings>()
+            .register_type::<Grabbable>()
+            .add_message::<Grabbed>()
+            .add_message::<Released>()
+            .add_message::<Activated>()
+            .add_observer(add_focus)
+            .add_systems(Update, (update_focus, grab_release).chain())
+            .add_systems(FixedUpdate, drive_held)
+            .add_systems(PostUpdate, draw_interaction_gizmos.after(TransformSystems::Propagate));
+    }
+}
+
+fn add_focus(trigger: On<Add, XrHand>, mut commands: Commands) {
+    commands.entity(trigger.entity).insert(HandFocus::default());
+}
+
+/// Fresh world pose of a direct child of the rig (avoids a frame of lag).
+fn rig_child_world(rig: &GlobalTransform, local: &Transform) -> Transform {
+    rig.mul_transform(*local).compute_transform()
+}
+
+fn body_of(entity: Entity, collider_of: &Query<&ColliderOf>) -> Entity {
+    collider_of.get(entity).map(|c| c.body).unwrap_or(entity)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_focus(
+    settings: Res<InteractSettings>,
+    spatial: SpatialQuery,
+    rig: Query<&GlobalTransform, With<XrRig>>,
+    mut hands: Query<(&XrHand, &Transform, &mut HandFocus)>,
+    pointers: Query<(&XrPointer, &Transform)>,
+    grabbable: Query<(), With<Grabbable>>,
+    collider_of: Query<&ColliderOf>,
+) {
+    let Ok(rig) = rig.single() else { return };
+    for (hand, hand_tf, mut focus) in &mut hands {
+        let hand_world = rig_child_world(rig, hand_tf);
+        let filter = SpatialQueryFilter::default();
+
+        // Near grab.
+        let near = spatial
+            .shape_intersections(
+                &Collider::sphere(settings.near_radius),
+                hand_world.translation,
+                Quat::IDENTITY,
+                &filter,
+            )
+            .into_iter()
+            .map(|e| body_of(e, &collider_of))
+            .find(|e| grabbable.contains(*e) && Some(*e) != focus.holding);
+
+        // Ray.
+        focus.ray_hit = None;
+        let mut ray_target = None;
+        if let Some((_, ptf)) = pointers.iter().find(|(p, _)| p.0 == hand.0) {
+            let pw = rig_child_world(rig, ptf);
+            let held = focus.holding;
+            if let Some(hit) = spatial.cast_ray_predicate(
+                pw.translation,
+                pw.forward(),
+                settings.ray_distance,
+                true,
+                &filter,
+                &|e| Some(body_of(e, &collider_of)) != held,
+            ) {
+                let body = body_of(hit.entity, &collider_of);
+                focus.ray_hit = Some((pw.translation + pw.forward() * hit.distance, body));
+                if grabbable.contains(body) {
+                    ray_target = Some(body);
+                }
+            }
+        }
+        focus.hover = near.or(ray_target);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grab_release(
+    mut commands: Commands,
+    settings: Res<InteractSettings>,
+    rig: Query<&GlobalTransform, With<XrRig>>,
+    mut hands: Query<(Entity, &XrHand, &HandState, &Transform, &PoseVelocity, &mut HandFocus)>,
+    pointers: Query<(Entity, &XrPointer, &Transform)>,
+    mut bodies: Query<(&Transform, &Grabbable, Option<&Held>, &mut LinearVelocity, &mut AngularVelocity)>,
+    mut grabbed: MessageWriter<Grabbed>,
+    mut released: MessageWriter<Released>,
+    mut activated: MessageWriter<Activated>,
+    mut haptics: MessageWriter<HapticPulse>,
+) {
+    let Ok(rig) = rig.single() else { return };
+    let mut steals = Vec::new();
+    for (hand_entity, hand, state, hand_tf, vel, mut focus) in &mut hands {
+        let side = hand.0;
+        // Release.
+        if let Some(held) = focus.holding
+            && !state.squeeze.pressed()
+        {
+            focus.holding = None;
+            if let Ok((_, grab, h, mut lin, mut ang)) = bodies.get_mut(held)
+                && h.is_some_and(|h| h.side == side)
+            {
+                lin.0 = vel.linear * grab.throw_scale;
+                ang.0 = vel.angular;
+                commands.entity(held).remove::<Held>();
+                released.write(Released { entity: held, side, velocity: lin.0 });
+            }
+        }
+        // Activate.
+        if let Some(held) = focus.holding
+            && state.trigger.just_pressed()
+        {
+            activated.write(Activated { entity: held, side });
+        }
+        // Grab.
+        if focus.holding.is_none()
+            && state.squeeze.just_pressed()
+            && let Some(target) = focus.hover
+            && let Ok((obj_tf, grab, prev, _, _)) = bodies.get(target)
+        {
+            let hand_world = rig_child_world(rig, hand_tf);
+            let near = hand_world.translation.distance(obj_tf.translation) < 0.35;
+            // Near grabs follow the hand; ray grabs follow the pointer so the
+            // object stays where you aimed (also the natural flat-screen feel).
+            let (grabber, grabber_world) = if near || grab.snap {
+                (hand_entity, hand_world)
+            } else {
+                let (pe, _, ptf) = pointers
+                    .iter()
+                    .find(|(_, p, _)| p.0 == side)
+                    .expect("pointer for every hand");
+                (pe, rig_child_world(rig, ptf))
+            };
+            let offset = if grab.snap {
+                Transform::IDENTITY
+            } else {
+                let inv = grabber_world.compute_affine().inverse();
+                Transform::from_matrix(Mat4::from(inv) * obj_tf.to_matrix())
+            };
+            if let Some(prev) = prev {
+                steals.push((prev.side, target));
+            }
+            commands.entity(target).insert(Held { side, grabber, offset });
+            focus.holding = Some(target);
+            grabbed.write(Grabbed { entity: target, side });
+            if settings.haptics {
+                haptics.write(HapticPulse { side, amplitude: 0.4, seconds: 0.03 });
+            }
+        }
+    }
+    // Hand-to-hand transfer: the other hand lets go.
+    for (side, entity) in steals {
+        for (_, hand, _, _, _, mut focus) in &mut hands {
+            if hand.0 == side && focus.holding == Some(entity) {
+                focus.holding = None;
+            }
+        }
+    }
+}
+
+fn drive_held(
+    time: Res<Time<Fixed>>,
+    settings: Res<InteractSettings>,
+    rig: Query<&GlobalTransform, With<XrRig>>,
+    grabbers: Query<&Transform, Or<(With<XrHand>, With<XrPointer>)>>,
+    mut held: Query<(&Held, &Position, &Rotation, &mut LinearVelocity, &mut AngularVelocity)>,
+) {
+    let dt = time.delta_secs();
+    if dt <= 0.0 {
+        return;
+    }
+    let Ok(rig) = rig.single() else { return };
+    for (held, pos, rot, mut lin, mut ang) in &mut held {
+        let Ok(gtf) = grabbers.get(held.grabber) else { continue };
+        let target = rig_child_world(rig, gtf).mul_transform(held.offset);
+        let v = (target.translation - pos.0) / dt;
+        lin.0 = v.clamp_length_max(settings.max_hold_speed);
+        let mut dq = (target.rotation * rot.0.inverse()).normalize();
+        if dq.w < 0.0 {
+            dq = -dq;
+        }
+        let (axis, angle) = dq.to_axis_angle();
+        ang.0 = if angle.is_finite() && axis.is_finite() { axis * angle / dt } else { Vec3::ZERO };
+    }
+}
+
+fn draw_interaction_gizmos(
+    mode: Res<XrMode>,
+    settings: Res<InteractSettings>,
+    mut gizmos: Gizmos,
+    hands: Query<(&XrHand, &HandFocus, &HandState)>,
+    pointers: Query<(&XrPointer, &GlobalTransform)>,
+    aabbs: Query<&ColliderAabb>,
+) {
+    for (hand, focus, state) in &hands {
+        if let Some(target) = focus.hover.filter(|_| focus.holding.is_none())
+            && let Ok(aabb) = aabbs.get(target)
+        {
+            let c = (aabb.min + aabb.max) * 0.5;
+            let size = aabb.max - aabb.min;
+            gizmos.cube(
+                Transform::from_translation(c).with_scale(size * 1.05),
+                Color::srgb(1.0, 0.85, 0.2),
+            );
+        }
+        if *mode == XrMode::Immersive && settings.draw_lasers && state.tracked {
+            if let Some((_, ptf)) = pointers.iter().find(|(p, _)| p.0 == hand.0) {
+                let start = ptf.translation();
+                let end = focus
+                    .ray_hit
+                    .map(|(p, _)| p)
+                    .unwrap_or(start + ptf.forward() * 2.0);
+                let color = if focus.hover.is_some() {
+                    Color::srgb(1.0, 0.85, 0.2)
+                } else {
+                    Color::srgba(1.0, 1.0, 1.0, 0.35)
+                };
+                gizmos.line(start, end, color);
+            }
+        }
+    }
+}

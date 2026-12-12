@@ -1,0 +1,32 @@
+[package]
+name = "forge"
+description = "Forge: a VR-first game engine. Prototype in the browser (WebXR), ship native (OpenXR)."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Hot-reload assets from disk while the game runs (native dev builds).
+dev = ["bevy/file_watcher"]
+
+[dependencies]
+bevy = { workspace = true, features = ["default"] }
+bevy_mod_xr.workspace = true
+avian3d.workspace = true
+serde.workspace = true
+ron.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+bevy_mod_openxr = { workspace = true, features = ["window_support"] }
+openxr = "0.21.1"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+raw-window-handle = "0.6"
+web-sys = { workspace = true, features = [
+  "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement",
+  "KeyboardEvent", "MouseEvent", "WheelEvent", "EventTarget", "AddEventListenerOptions",
+  "console", "Performance"
+] }
