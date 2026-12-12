@@ -1,0 +1,7 @@
+{
+  "name": "forge-webtest",
+  "private": true,
+  "type": "module",
+  "description": "Headless Chrome smoke test for Forge web builds (flat + emulated WebXR).",
+  "dependencies": { "puppeteer-core": "^24.0.0" }
+}

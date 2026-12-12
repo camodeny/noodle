@@ -1,0 +1,34 @@
+# Forge — notes for agents
+
+VR game engine on Bevy 0.19.1. Read README.md first. Rust lives in `~/.cargo/bin` (not on PATH by default):
+`export PATH=$HOME/.cargo/bin:$PATH`.
+
+## Key versions (keep in lockstep)
+bevy 0.19.1 · bevy_mod_openxr/bevy_mod_xr 0.6 (requires bevy 0.19) · avian3d 0.7 · wasm-bindgen 0.2.130 (CLI must match Cargo.lock).
+Check dependency source in `~/.cargo/registry/src/*/<crate>-<ver>` instead of guessing APIs.
+
+## Architecture
+- Game code only uses `forge::xr` (XrRig/XrHead/XrHand/XrPointer/HandState/HapticPulse). Backends write into it in
+  `PreUpdate` (`XrSystems::Sync`): `backend_openxr.rs` (native), `web/mod.rs` (wasm), `flat.rs` (simulator, when `XrMode::Flat`).
+- Web: no winit. `web/forge.js` owns the frame loop and calls `forge_frame(Float32Array)`. Layout of that array is
+  documented at the top of `web/mod.rs` and must match `forge.js` (VIEW_STRIDE=27, HAND_STRIDE=24).
+- Rendering in WebXR: two eye cameras with viewports render into the wgpu WebGL2 canvas; forge.js blits it to the XR layer.
+
+## Verifying changes (do this — screenshots lie when the display sleeps)
+- Type-check both targets: `./forge check`
+- Native scripted run (desktop simulator), assert on logged events:
+  ```sh
+  cargo build -p sandbox && cd games/sandbox && BEVY_ASSET_ROOT=$PWD \
+    FORGE_SCRIPT="40:yaw=-0.245;40:pitch=-0.305;55:rmb=1;85:lmb=1;88:lmb=0;110:rmb=0;150:shot=/tmp/s.png;160:exit" \
+    ../../target/debug/sandbox 2>&1 | grep "forge event"
+  ```
+  (commands: yaw/pitch/lmb/rmb/key=KeyW:1/move=x,y,z/shot=path/exit; see devtools.rs). Rig spawns at (0,0,1.5), eye height 1.6.
+  Native screenshots are black if the Mac's display is asleep; rely on `forge event:` log lines then.
+- Web: `./forge build-web sandbox && (cd dist/sandbox && python3 -m http.server 8765 &)` then
+  `cd tools/webtest && npm i && node webtest.mjs "http://localhost:8765/?emulate&stereo" /tmp/web vr`
+  (IWER emulates a Quest 3; headless Chrome renders offscreen so these screenshots work even when the display sleeps).
+
+## Gotchas
+- Changing cargo profile/config flags triggers a full rebuild (~5 min). Release web builds use fat LTO and take a long time.
+- `bevy::tasks::tick_global_task_pools_on_main_thread` doesn't exist on wasm; async work runs on the browser microtask queue.
+- Quest native (`tools/quest.sh`) is written but has not been run: no Android SDK/NDK on the dev machine yet.
