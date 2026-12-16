@@ -120,3 +120,7 @@ forge               CLI
 - Native release builds use fat LTO, `codegen-units = 1` and `panic = abort`. Pipelined rendering is off for lower pose latency.
 - The desktop mirror window uses vsync only in flat mode, so it never throttles the headset's frame pacing.
 - In the browser, the `?scale=0.7` URL parameter lowers WebXR resolution on slower headsets (default 0.9).
+
+## License
+
+Public domain, via [the Unlicense](LICENSE). Use it for anything, no attribution required.
