@@ -36,7 +36,10 @@ const DIST = path.join(ROOT, 'dist', game);
 const ASSETS = path.join(ROOT, 'games', game, 'assets');
 const env = { ...process.env, PATH: `${process.env.HOME}/.cargo/bin:${process.env.PATH}` };
 
-let current = { url: './pkg/game.js', version: 0 };
+// Games on the from-scratch engine build to a single .wasm with no bindgen step, and have their own page runtime.
+const anvil = /^anvil\b/m.test(fs.readFileSync(path.join(ROOT, 'games', game, 'Cargo.toml'), 'utf8'));
+const WEB = path.join(ROOT, 'web', ...(anvil ? ['anvil'] : []));
+let current = { url: anvil ? './game.wasm' : './pkg/game.js', version: 0 };
 const clients = new Set();
 const send = (event, data) => {
   const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -110,9 +113,11 @@ if (live) {
 setInterval(() => { for (const res of clients) res.write(': ping\n\n'); }, 15000);
 
 // ---- rebuilds -------------------------------------------------------------------
-const run = (cmd, argv) =>
+const buildAnvil = () => run('cargo', ['build', '-p', game, '--lib', '--target', 'wasm32-unknown-unknown', '--profile', 'web',
+  '--target-dir', 'target/anvil', '--message-format=short'], { RUSTFLAGS: '-Ctarget-feature=+simd128,+bulk-memory' });
+const run = (cmd, argv, extra = {}) =>
   new Promise((resolve) => {
-    const p = spawn(cmd, argv, { cwd: ROOT, env });
+    const p = spawn(cmd, argv, { cwd: ROOT, env: { ...env, ...extra } });
     let out = '';
     p.stdout.on('data', (d) => (out += d));
     p.stderr.on('data', (d) => { out += d; process.stderr.write(d); });
@@ -127,7 +132,7 @@ async function rebuild() {
   send('building', {});
   const t0 = Date.now();
   log('rebuilding wasm…');
-  const cargo = await run('cargo', [
+  const cargo = anvil ? await buildAnvil() : await run('cargo', [
     'build', '-p', game, '--target', 'wasm32-unknown-unknown', '--config', 'profile.dev.debug=false',
     '--message-format=short',
   ]);
@@ -135,6 +140,13 @@ async function rebuild() {
     const errors = cargo.out.split('\n').filter((l) => /error/.test(l)).slice(0, 12).join('\n');
     log('build failed');
     send('build-error', { message: errors || cargo.out.slice(-2000) });
+  } else if (anvil) {
+    const version = current.version + 1;
+    fs.copyFileSync(path.join(ROOT, 'target/anvil/wasm32-unknown-unknown/web', `${game}.wasm`), path.join(DIST, `game.v${version}.wasm`));
+    fs.rmSync(path.join(DIST, `game.v${version - 2}.wasm`), { force: true });
+    current = { url: `./game.v${version}.wasm`, version };
+    log(`built v${version} in ${((Date.now() - t0) / 1000).toFixed(1)}s -> hot-swapping ${clients.size} page(s)`);
+    send('code', current);
   } else {
     const version = current.version + 1;
     const outDir = path.join(DIST, 'pkg', `v${version}`);
@@ -188,15 +200,15 @@ if (fs.existsSync(ASSETS)) {
   });
 }
 const codeChanged = debounce(rebuild, 250);
-for (const dir of [path.join(ROOT, 'crates'), path.join(ROOT, 'games', game, 'src')]) {
+for (const dir of [path.join(ROOT, 'crates', anvil ? 'anvil' : 'forge'), path.join(ROOT, 'games', game, 'src')]) {
   fs.watch(dir, { recursive: true }, (_, f) => {
-    if (!ignore(f) && /\.(rs|toml|wgsl)$/.test(f)) codeChanged();
+    if (!ignore(f) && /\.(rs|toml|wgsl|vert|frag|glsl)$/.test(f)) codeChanged();
   });
 }
 fs.watch(path.join(ROOT, 'games', game, 'Cargo.toml'), () => codeChanged());
-fs.watch(path.join(ROOT, 'web'), (_, f) => {
-  if (ignore(f)) return;
-  fs.copyFileSync(path.join(ROOT, 'web', f), path.join(DIST, f));
+fs.watch(WEB, (_, f) => {
+  if (ignore(f) || !fs.statSync(path.join(WEB, f), { throwIfNoEntry: false })?.isFile()) return;
+  fs.copyFileSync(path.join(WEB, f), path.join(DIST, f));
   log(`runtime ${f} changed`);
   send('page', {});
 });

@@ -24,13 +24,30 @@ optimize_wasm() {
   if command -v wasm-opt >/dev/null; then
     echo "==> wasm-opt -O3"
     wasm-opt -O3 -g --enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext \
-      --enable-mutable-globals --enable-reference-types --enable-multivalue -o "$1" "$1"
+      --enable-mutable-globals --enable-reference-types --enable-multivalue "${@:2}" -o "$1" "$1"
   else
     echo "==> wasm-opt not found, skipping (brew install binaryen): the build runs about 3% slower without it"
   fi
 }
 
+uses_anvil() { grep -q '^anvil' "$ROOT/games/$1/Cargo.toml"; }
+
+# Games on the from-scratch engine (crates/anvil) compile straight to one .wasm file: no bindgen step.
+build_anvil() {
+  local game="$1" out="$ROOT/dist/$1"
+  (cd "$ROOT" && RUSTFLAGS="-Ctarget-feature=+simd128,+bulk-memory" cargo build -p "$game" --lib \
+    --target wasm32-unknown-unknown --profile web --target-dir target/anvil)
+  rm -rf "$out"; mkdir -p "$out"
+  cp "$ROOT/target/anvil/wasm32-unknown-unknown/web/$game.wasm" "$out/game.wasm"
+  optimize_wasm "$out/game.wasm" --enable-simd
+  cp "$ROOT/web/anvil/"* "$out/"
+  [[ -d "$ROOT/games/$game/assets" ]] && cp -R "$ROOT/games/$game/assets" "$out/assets"
+  sed -i.bak "s#<title>Anvil</title>#<title>$game · Anvil</title>#" "$out/index.html" && rm "$out/index.html.bak"
+  echo "==> built $out ($(($(wc -c < "$out/game.wasm") / 1024)) KB wasm, $(($(gzip -c "$out/game.wasm" | wc -c) / 1024)) KB gzipped)"
+}
+
 build_web() {
+  if uses_anvil "$1"; then build_anvil "$1"; return; fi
   local game="$1"; shift
   local profile="dev" dir="debug" pkg="" prev=""
   for a in "$@"; do

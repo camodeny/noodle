@@ -121,6 +121,12 @@ tools/quest.sh      Quest APK build
 forge               CLI
 ```
 
+## Anvil: the from-scratch engine
+
+[`crates/anvil`](crates/anvil/README.md) is a second engine with no dependencies, built for the Quest browser. It runs
+the sandbox (`./forge web anvil_sandbox`) at a small fraction of the CPU cost and rebuilds in seconds. It will replace
+the Bevy-based one once it can run Rune Rings.
+
 ## Performance notes
 
 - Native release builds use fat LTO, `codegen-units = 1` and `panic = abort`. Pipelined rendering is off for lower pose latency.

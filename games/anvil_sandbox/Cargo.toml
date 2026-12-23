@@ -1,0 +1,11 @@
+[package]
+name = "anvil_sandbox"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anvil = { path = "../../crates/anvil" }

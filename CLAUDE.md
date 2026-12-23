@@ -40,3 +40,11 @@ out → hold (JS-drawn space, saves/restores all GL state it touches) → in onc
 - Changing cargo profile/config flags triggers a full rebuild (~5 min). Release web builds use fat LTO and take a long time.
 - `bevy::tasks::tick_global_task_pools_on_main_thread` doesn't exist on wasm; async work runs on the browser microtask queue.
 - Quest native (`tools/quest.sh`) is written but has not been run: no Android SDK/NDK on the dev machine yet.
+
+## Anvil (crates/anvil, games/anvil_sandbox, web/anvil)
+The from-scratch engine. Keep it dependency-free. Read `crates/anvil/README.md` first.
+- Wasm imports are in `host.rs` and implemented by `createHost` in `web/anvil/anvil.js`: change both together. Same for the
+  per-frame float block (`FRAME` in `app.rs`).
+- Verify: `cargo test -p anvil`, then `tools/webtest/anvil-shot.mjs <url> <out> flat vr mv` and look at the pictures.
+  `mv` runs the multiview path in software Chrome, the only way to exercise the Quest code path without a Quest.
+- GPU timer queries are illegal while a multiview framebuffer is bound: draws get dropped silently.

@@ -145,8 +145,8 @@ if (args.includes('--trace')) {
     if (args.includes('--draws')) for (const d of p.list ?? []) console.log(`      prog${String(d.prog).padEnd(3)} idx=${String(d.n).padStart(6)} inst=${String(d.inst).padStart(3)} off=${String(d.off).padStart(8)} ubo=${d.ubo} tex=${d.tex}`);
   }
 }
-const r = result, ms = (x) => x.toFixed(2).padStart(6);
-console.log(`${label.padEnd(14)} x${throttle} ${r.size} ${r.fps.toFixed(1).padStart(5)} fps | engine ${ms(r.engine)} ms = main ${ms(r.main)} (fixed ${ms(r.fixed)} @ ${r.ticks.toFixed(2)} ticks, other ${ms(r.main - r.fixed)}) + render ${ms(r.engine - r.main)}`);
+const r = result, ms = (x) => (x ?? NaN).toFixed(2).padStart(6);
+console.log(`${label.padEnd(14)} x${throttle} ${r.size} ${r.fps.toFixed(1).padStart(5)} fps | engine ${ms(r.engine)} ms = main ${ms(r.main)} (fixed ${ms(r.fixed)} @ ${(r.ticks ?? NaN).toFixed(2)} ticks, other ${ms(r.main - r.fixed)}) + render ${ms(r.engine - r.main)}`);
 if (r.gpu != null) console.log(`  gpu drain (${args.includes('--gpu-read') ? 'readPixels' : 'gl.finish'}) ${r.gpu.toFixed(2)} ms/frame`);
 if (r.gl) { console.log('  gl/frame:', JSON.stringify(r.gl)); console.log('  top:', r.top); }
 if (opt('--shot')) await page.screenshot({ path: opt('--shot') });
