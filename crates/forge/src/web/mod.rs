@@ -9,10 +9,10 @@
 //! * Each XR frame, JS packs the viewer pose, per-eye projection and viewport,
 //!   and controller state into one `Float32Array` (layout below). Rust turns it
 //!   into eye cameras plus the unified [`XrHead`]/[`XrHand`]/[`XrPointer`] API.
-//! * Bevy renders both eyes side by side into the WebGL2 canvas (which wgpu
-//!   created). JS then blits the canvas's default framebuffer into the
-//!   `XRWebGLLayer` framebuffer. That costs one cheap full-screen blit and
-//!   needs no wgpu changes.
+//! * Each eye renders into its own eye-sized target, then one pass draws both
+//!   side by side into the WebGL2 canvas (which wgpu created); see [`stereo`].
+//!   wgpu's present of the canvas goes to the `XRWebGLLayer` framebuffer
+//!   (redirected by `forge.js`) or is blitted there by JS.
 //!
 //! ## XR frame layout (f32)
 //! ```text
@@ -26,7 +26,7 @@
 use crate::flat::PointerLocked;
 use crate::xr::*;
 use bevy::app::PluginsState;
-use bevy::camera::Viewport;
+use bevy::camera::RenderTarget;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput, NativeKey, NativeKeyCode};
 use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
@@ -40,6 +40,8 @@ use raw_window_handle::{
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use wasm_bindgen::prelude::*;
+
+mod stereo;
 
 const VIEW_STRIDE: usize = 27;
 const HAND_STRIDE: usize = 24;
@@ -99,11 +101,61 @@ struct XrFrameData(Vec<f32>);
 #[derive(Component)]
 pub struct WebXrEye(pub usize);
 
+// Sample the main schedule separately from extraction and rendering. WebGL
+// submission can block on the driver, so these are wall times, not GPU timings.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn now_ms() -> f64;
+}
+
+#[derive(Resource, Default)]
+struct FrameProfile {
+    start: f64,
+    fixed_start: f64,
+    fixed_ms: f64,
+    ticks: u32,
+    main_ms: f64,
+    frames: u32,
+}
+
+fn fixed_start(mut profile: ResMut<FrameProfile>) {
+    profile.fixed_start = now_ms();
+}
+
+fn fixed_end(mut profile: ResMut<FrameProfile>) {
+    profile.fixed_ms += now_ms() - profile.fixed_start;
+    profile.ticks += 1;
+}
+
+fn main_end(mut profile: ResMut<FrameProfile>) {
+    profile.main_ms += now_ms() - profile.start;
+    profile.frames += 1;
+}
+
+/// Average main schedule time, fixed-step time (included in main), and ticks per frame.
+#[wasm_bindgen]
+pub fn forge_take_profile() -> Vec<f64> {
+    SHARED.with(|s| {
+        let mut state = s.borrow_mut();
+        let Some(app) = state.app.as_mut() else { return Vec::new() };
+        let mut profile = app.world_mut().resource_mut::<FrameProfile>();
+        let p = std::mem::take(&mut *profile);
+        let n = p.frames.max(1) as f64;
+        vec![p.main_ms / n, p.fixed_ms / n, p.ticks as f64 / n]
+    })
+}
+
 pub struct WebPlugin;
 
 impl Plugin for WebPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<XrFrameData>()
+        app.add_plugins(stereo::StereoPlugin)
+            .init_resource::<XrFrameData>()
+            .init_resource::<FrameProfile>()
+            .add_systems(FixedFirst, fixed_start)
+            .add_systems(FixedLast, fixed_end)
+            .add_systems(Last, main_end)
             .add_systems(Startup, spawn_eyes.after(crate::xr::spawn_rig))
             .add_systems(
                 PreUpdate,
@@ -226,11 +278,7 @@ fn step(app: &mut App, xr: &[f32]) -> bool {
         world.insert_resource(PendingRestore(r));
     }
     let world = app.world_mut();
-    let Some(window) = world
-        .query_filtered::<Entity, With<PrimaryWindow>>()
-        .iter(world)
-        .next()
-    else {
+    let Some(window) = primary_window(world) else {
         return true;
     };
 
@@ -298,8 +346,23 @@ fn step(app: &mut App, xr: &[f32]) -> bool {
     }
     let _ = NativeKeyCode::Unidentified;
 
+    world.resource_mut::<FrameProfile>().start = now_ms();
     app.update();
     true
+}
+
+/// The primary window, found once: a fresh `world.query` every frame would rebuild its state over every archetype.
+fn primary_window(world: &mut World) -> Option<Entity> {
+    #[derive(Resource)]
+    struct PrimaryWindowEntity(Entity);
+    if let Some(cached) = world.get_resource::<PrimaryWindowEntity>()
+        && world.get::<PrimaryWindow>(cached.0).is_some()
+    {
+        return Some(cached.0);
+    }
+    let window = world.query_filtered::<Entity, With<PrimaryWindow>>().iter(world).next()?;
+    world.insert_resource(PrimaryWindowEntity(window));
+    Some(window)
 }
 
 fn set_size(world: &mut World, window: Entity, w: u32, h: u32, dpr: f32) {
@@ -309,6 +372,34 @@ fn set_size(world: &mut World, window: Entity, w: u32, h: u32, dpr: f32) {
             win.resolution.set_physical_resolution(w.max(1), h.max(1));
         }
     }
+}
+
+/// Every system of every schedule, main world and render world, one per line (`world\tschedule\tsystem`).
+/// A profiling aid: `await forge.wasm.forge_systems()` in the console lists what runs each frame.
+#[wasm_bindgen]
+pub fn forge_systems() -> String {
+    SHARED.with(|s| {
+        let s = s.borrow();
+        let Some(app) = s.app.as_ref() else { return String::new() };
+        let mut out = String::new();
+        let mut dump = |world_name: &str, world: &World| {
+            let Some(schedules) = world.get_resource::<Schedules>() else { return };
+            for (label, schedule) in schedules.iter() {
+                let Ok(systems) = schedule.systems() else {
+                    out.push_str(&format!("{world_name}\t{label:?}\t(not initialized: {} systems)\n", schedule.systems_len()));
+                    continue;
+                };
+                for (_, system) in systems {
+                    out.push_str(&format!("{world_name}\t{label:?}\t{}\n", system.name()));
+                }
+            }
+        };
+        dump("main", app.world());
+        if let Some(render) = app.get_sub_app(bevy::render::RenderApp) {
+            dump("render", render.world());
+        }
+        out
+    })
 }
 
 /// Live reload: re-fetch an asset (path relative to `assets/`).
@@ -403,30 +494,16 @@ fn collect_haptics(mut pulses: MessageReader<HapticPulse>) {
 
 fn spawn_eyes(mut commands: Commands, rig: Query<Entity, With<XrRig>>) {
     let Ok(rig) = rig.single() else { return };
-    commands.entity(rig).with_children(|p| {
-        for i in 0..2 {
-            p.spawn((
-                WebXrEye(i),
-                Name::new(format!("WebXrEye{i}")),
-                Camera3d::default(),
-                Camera {
-                    is_active: false,
-                    order: 10 + i as isize,
-                    // Both eyes share one canvas; only the first clears it.
-                    clear_color: if i == 0 { ClearColorConfig::Default } else { ClearColorConfig::None },
-                    ..default()
-                },
-                Projection::custom(XrProjection::default()),
-            ));
-        }
-    });
+    commands.entity(rig).with_children(stereo::spawn_eye_cameras);
+    commands.spawn(stereo::composite_camera());
 }
 
-fn toggle_eyes(mode: Res<XrMode>, mut eyes: Query<&mut Camera, With<WebXrEye>>) {
+#[allow(clippy::type_complexity)]
+fn toggle_eyes(mode: Res<XrMode>, mut cams: Query<&mut Camera, Or<(With<WebXrEye>, With<stereo::EyeComposite>)>>) {
     if !mode.is_changed() {
         return;
     }
-    for mut cam in &mut eyes {
+    for mut cam in &mut cams {
         cam.is_active = *mode == XrMode::Immersive;
     }
 }
@@ -458,7 +535,10 @@ fn bevy_projection(m: &[f32], near: f32) -> Mat4 {
 #[allow(clippy::type_complexity)]
 fn apply_xr_frame(
     data: Res<XrFrameData>,
-    mut eyes: Query<(&WebXrEye, &mut Transform, &mut Camera, &mut Projection), (Without<XrHead>, Without<XrHand>, Without<XrPointer>)>,
+    mut eyes: Query<
+        (&WebXrEye, &mut Transform, &mut Camera, &mut Projection, &mut RenderTarget, &mut stereo::EyeRect),
+        (Without<XrHead>, Without<XrHand>, Without<XrPointer>),
+    >,
     mut head: Query<&mut Transform, (With<XrHead>, Without<XrHand>, Without<XrPointer>)>,
     mut hands: Query<(&XrHand, &mut Transform, &mut HandState), Without<XrPointer>>,
     mut pointers: Query<(&XrPointer, &mut Transform), Without<XrHand>>,
@@ -474,7 +554,7 @@ fn apply_xr_frame(
     if d.len() < hand_base + 2 * HAND_STRIDE {
         return;
     }
-    for (eye, mut tf, mut cam, mut proj) in &mut eyes {
+    for (eye, mut tf, mut cam, mut proj, mut target, mut rect) in &mut eyes {
         if eye.0 >= views {
             cam.is_active = false;
             continue;
@@ -489,13 +569,17 @@ fn apply_xr_frame(
             p.projection_matrix = bevy_projection(&v[7..23], near);
         }
         let (x, y, w, h) = (v[23], v[24], v[25], v[26]);
-        // WebXR viewports are bottom-left origin; Bevy's are top-left.
+        // WebXR viewports are bottom-left origin; the canvas composite uses top-left.
         let top = (fb_h - (y + h)).max(0.0);
-        cam.viewport = Some(Viewport {
-            physical_position: UVec2::new(x as u32, top as u32),
-            physical_size: UVec2::new(w.max(1.0) as u32, h.max(1.0) as u32),
-            ..default()
-        });
+        let size = UVec2::new(w.max(1.0) as u32, h.max(1.0) as u32);
+        // Each eye renders into its own eye-sized target (see `stereo`), resized with the viewport.
+        if !matches!(*target, RenderTarget::None { size: s } if s == size) {
+            *target = RenderTarget::None { size };
+        }
+        let r = UVec4::new(x as u32, top as u32, size.x, size.y);
+        if rect.0 != r {
+            rect.0 = r;
+        }
     }
     if let Ok(mut head) = head.single_mut() {
         *head = pose(&d[head_base..head_base + 7]);

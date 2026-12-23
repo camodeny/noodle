@@ -8,13 +8,19 @@
 //! ```text
 //! FORGE_SCRIPT="30:pitch=-0.6;40:rmb=1;70:pitch=0.2;71:yaw=0.4;90:rmb=0;120:shot=out.png;140:exit"
 //! ```
-//! Commands: `yaw=`, `pitch=` (radians), `lmb=0|1`, `rmb=0|1`, `key=KeyW:1`, `move=x,y,z` (rig),
+//! Commands: `yaw=`, `pitch=` (radians), `lmb=0|1`, `rmb=0|1`, `key=KeyW:1` (any letter/digit, Space, Tab,
+//! arrows, ...), `mouse=dx,dy` (pixels of mouse motion this frame), `move=x,y,z` (rig),
 //! `shot=path.png`, `exit`.
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 
 pub struct DevToolsPlugin;
+
+/// `FORGE_SCRIPT` injects input here (`PreUpdate`, after Bevy's input systems, before [`crate::xr::XrSystems::Sync`]).
+/// Order game systems that read raw mouse/keyboard input in `PreUpdate` after this set.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScriptSystems;
 
 #[derive(Component)]
 struct FpsText;
@@ -27,6 +33,10 @@ impl Plugin for DevToolsPlugin {
         if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
             app.add_plugins(FrameTimeDiagnosticsPlugin::default());
         }
+        app.configure_sets(
+            PreUpdate,
+            ScriptSystems.after(bevy::input::InputSystems).before(crate::xr::XrSystems::Sync),
+        );
         app.insert_resource(ShowFps(false))
             .add_systems(Startup, spawn_fps)
             .add_systems(Update, (toggle_fps, update_fps));
@@ -34,7 +44,7 @@ impl Plugin for DevToolsPlugin {
         if let Ok(script) = std::env::var("FORGE_SCRIPT") {
             let steps = parse_script(&script);
             app.add_systems(Last, log_interactions);
-            app.add_systems(PreUpdate, run_script(steps).after(bevy::input::InputSystems).before(crate::xr::XrSystems::Sync));
+            app.add_systems(PreUpdate, run_script(steps).in_set(ScriptSystems));
         }
         #[cfg(not(target_family = "wasm"))]
         if let Ok(path) = std::env::var("FORGE_AUTOSHOT") {
@@ -123,9 +133,10 @@ fn run_script(
     Query<&mut Transform, With<crate::xr::XrRig>>,
     MessageWriter<AppExit>,
     ResMut<crate::flat::PointerLocked>,
+    ResMut<bevy::input::mouse::AccumulatedMouseMotion>,
 ) {
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
-    move |mut commands, mut frame, mut sim, mut mouse, mut keys, mut rig, mut exit, mut locked| {
+    move |mut commands, mut frame, mut sim, mut mouse, mut keys, mut rig, mut exit, mut locked, mut motion| {
         *frame += 1;
         // Scripts act as if the mouse were captured.
         if !locked.0 {
@@ -143,13 +154,17 @@ fn run_script(
                 }
                 "key" => {
                     if let Some((k, v)) = arg.split_once(':') {
-                        let code = match k {
-                            "KeyW" => KeyCode::KeyW, "KeyA" => KeyCode::KeyA, "KeyS" => KeyCode::KeyS,
-                            "KeyD" => KeyCode::KeyD, "KeyE" => KeyCode::KeyE, "KeyR" => KeyCode::KeyR,
-                            "KeyX" => KeyCode::KeyX, "KeyZ" => KeyCode::KeyZ, "Space" => KeyCode::Space,
-                            _ => continue,
+                        let Some(code) = script_key(k) else {
+                            warn!("forge script: unknown key {k}");
+                            continue;
                         };
                         if v == "1" { keys.press(code) } else { keys.release(code) }
+                    }
+                }
+                "mouse" => {
+                    let v: Vec<f32> = arg.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    if let [x, y] = v.as_slice() {
+                        motion.delta += Vec2::new(*x, *y);
                     }
                 }
                 "move" => {
@@ -168,6 +183,37 @@ fn run_script(
             }
         }
     }
+}
+
+/// Key names accepted by the `key=` script command (DOM `KeyboardEvent.code` spelling).
+#[cfg(not(target_family = "wasm"))]
+fn script_key(name: &str) -> Option<KeyCode> {
+    use KeyCode::*;
+    if let Some(c) = name.strip_prefix("Key").filter(|c| c.len() == 1) {
+        const LETTERS: [KeyCode; 26] = [
+            KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ,
+            KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+        ];
+        let i = c.chars().next()?.to_ascii_uppercase() as usize;
+        return LETTERS.get(i.checked_sub('A' as usize)?).copied();
+    }
+    if let Some(d) = name.strip_prefix("Digit").and_then(|d| d.parse::<usize>().ok()) {
+        return [Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9].get(d).copied();
+    }
+    Some(match name {
+        "Space" => Space,
+        "Tab" => Tab,
+        "Enter" => Enter,
+        "Escape" => Escape,
+        "Backspace" => Backspace,
+        "ShiftLeft" => ShiftLeft,
+        "ControlLeft" => ControlLeft,
+        "ArrowUp" => ArrowUp,
+        "ArrowDown" => ArrowDown,
+        "ArrowLeft" => ArrowLeft,
+        "ArrowRight" => ArrowRight,
+        _ => return None,
+    })
 }
 
 /// In scripted runs, log interaction events so tests can assert on them without screenshots.

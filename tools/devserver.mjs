@@ -2,7 +2,7 @@
 // Forge web dev server: serves dist/<game>, watches sources, and pushes live updates
 // to the page over Server-Sent Events so you never have to leave VR.
 //
-//   node tools/devserver.mjs <game> [--port 8080] [--host 127.0.0.1]
+//   node tools/devserver.mjs <game> [--port 8080] [--https] [--host IP]
 //
 // - games/<game>/assets/**   -> copied to dist, page re-fetches just that asset (`asset` event)
 // - crates/**, games/<game>/src/**, Cargo files -> wasm rebuilt into pkg/v<N>/, page hot-swaps it (`code`)
@@ -10,6 +10,10 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
+import { createGzip } from 'node:zlib';
+import { pipeline } from 'node:stream';
+import { credentials, lanAddress } from './lan-https.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -21,9 +25,11 @@ const opt = (name, dflt) => {
   return i >= 0 ? args[i + 1] : dflt;
 };
 const port = Number(opt('--port', 8080));
-const host = opt('--host', '127.0.0.1');
+const tls = args.includes('--https');
+const live = !args.includes('--release');
+const host = opt('--host') ?? (tls ? lanAddress() : '127.0.0.1');
 if (!game || !fs.existsSync(path.join(ROOT, 'games', game))) {
-  console.error('usage: node tools/devserver.mjs <game> [--port N] [--host H]');
+  console.error('usage: node tools/devserver.mjs <game> [--port N] [--https] [--host IP]');
   process.exit(1);
 }
 const DIST = path.join(ROOT, 'dist', game);
@@ -46,36 +52,60 @@ const MIME = {
   '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json', '.bin': 'application/octet-stream',
   '.ogg': 'audio/ogg', '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.css': 'text/css', '.svg': 'image/svg+xml',
 };
-http
-  .createServer((req, res) => {
-    const url = new URL(req.url, 'http://x');
-    if (url.pathname === '/__forge/events') {
+const server = tls ? https.createServer(credentials(ROOT, host)) : http.createServer();
+server.on('request', (req, res) => {
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    } catch {
+      return res.writeHead(400).end();
+    }
+    if (live && pathname === '/__forge/xr' && req.method === 'POST') {
+      if (req.headers.origin !== `https://${req.headers.host}` && req.headers.origin !== `http://${req.headers.host}`) return res.writeHead(403).end();
+      let message = '';
+      req.setEncoding('utf8');
+      req.on('data', chunk => { if (message.length < 512) message += chunk.slice(0, 512); });
+      req.on('end', () => {
+        log('XR', message.slice(0,512).replace(/[^ -~]/g, ' '));
+        res.writeHead(204).end();
+      });
+      return;
+    }
+    if (live && pathname === '/__forge/events') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
       res.write(': connected\n\n');
       clients.add(res);
       req.on('close', () => clients.delete(res));
       return;
     }
-    if (url.pathname === '/__forge/dev.json') {
+    if (live && pathname === '/__forge/dev.json') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end(JSON.stringify(current));
     }
-    let file = path.join(DIST, decodeURIComponent(url.pathname));
-    if (!file.startsWith(DIST)) return res.writeHead(403).end();
-    if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html');
-    fs.readFile(file, (err, buf) => {
-      if (err) return res.writeHead(404).end('not found');
-      res.writeHead(200, {
-        'Content-Type': MIME[path.extname(file)] ?? 'application/octet-stream',
-        'Cache-Control': 'no-store',
-      });
-      res.end(buf);
+    let file = path.join(DIST, pathname);
+    if (!file.startsWith(DIST + path.sep) || pathname.includes('\0')) return res.writeHead(403).end();
+    if (pathname.endsWith('/')) file = path.join(file, 'index.html');
+    fs.realpath(file, (err, resolved) => {
+      if (err || !resolved.startsWith(DIST + path.sep)) return res.writeHead(404).end('not found');
+      const ext = path.extname(file);
+      res.setHeader('Content-Type', MIME[ext] ?? 'application/octet-stream');
+      res.setHeader('Cache-Control', 'no-store');
+      const streams = [fs.createReadStream(resolved)];
+      // Debug wasm is large. Stream it compressed to keep headset loads quick over Wi-Fi.
+      if (ext === '.wasm' && /\bgzip\b/.test(req.headers['accept-encoding'] ?? '')) {
+        res.setHeader('Content-Encoding', 'gzip');
+        streams.push(createGzip({ level: 1 }));
+      }
+      pipeline(...streams, res, () => {}); // A refresh can close a stream mid-transfer.
     });
   })
   .listen(port, host, () => {
-    log(`serving http://${host === '0.0.0.0' ? 'localhost' : host}:${port}  (live updates on; add ?emulate to fake a Quest 3)`);
-    log(`Quest over USB: adb reverse tcp:${port} tcp:${port}, then open http://localhost:${port} in Quest Browser`);
+    const url = `${tls ? 'https' : 'http'}://${host}:${port}`;
+    log(`serving ${url} (${live ? 'live updates on' : 'static release'})`);
+    if (tls) log(`Quest on the same Wi-Fi: open ${url} and accept the local certificate warning.`);
+    else log(`Quest over USB: adb reverse tcp:${port} tcp:${port}, then open http://localhost:${port} in Quest Browser`);
   });
+if (live) {
 // Keep SSE connections alive through proxies/idle timers.
 setInterval(() => { for (const res of clients) res.write(': ping\n\n'); }, 15000);
 
@@ -170,3 +200,4 @@ fs.watch(path.join(ROOT, 'web'), (_, f) => {
   log(`runtime ${f} changed`);
   send('page', {});
 });
+}

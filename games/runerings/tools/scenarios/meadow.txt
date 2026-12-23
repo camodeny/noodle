@@ -1,0 +1,39 @@
+# Rings mid-cast, a wandering gravity well pulling props, woven stones, reveal, grapple.
+wait 60
+look 0 -0.3
+begin
+wait 40
+shot SHOTS/rings-verbs.png
+pairs Create.Light
+verb Influence
+wait 30
+shot SHOTS/rings-forms.png
+form Influence.Attract
+pairs Animate.Wander
+end
+wait 300
+look 0 -0.15
+shot SHOTS/well.png
+wait 200
+shot SHOTS/well2.png
+# woven stones that roll: Create Stone, Grow, Duplicate x4
+look 0.5 -0.35
+cast Create.Stone Transform.Grow Divide.Duplicate:4
+wait 160
+shot SHOTS/stones.png
+# reveal a runestone (the left one)
+look 0.42 -0.1
+cast Reveal.Properties
+wait 20
+shot SHOTS/reveal.png
+# direct spells on a prop: give a crate an Attract field
+look -0.55 -0.5
+cast Influence.Attract
+wait 60
+# grapple onto the lookout rock
+look -1.62 0.02
+cast Force.Pull
+wait 160
+look -1.62 -0.4
+shot SHOTS/grapple.png
+exit

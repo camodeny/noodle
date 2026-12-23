@@ -202,10 +202,12 @@ pub fn spawn_rig(
     };
     commands.entity(rig).with_children(|rig| {
         // The head is also the spatial-audio listener (ears ~15 cm apart).
+        // (Web builds have audio only with Forge's `audio` feature.)
         rig.spawn((
             XrHead,
             Name::new("XrHead"),
             Transform::from_xyz(0.0, 1.6, 0.0),
+            #[cfg(any(not(target_family = "wasm"), feature = "audio"))]
             SpatialListener::new(0.15),
         ));
         for side in Side::BOTH {

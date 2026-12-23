@@ -32,7 +32,19 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Web build: small + fast.
+# Web build: tuned for frame time, not download size. A headset's CPU is the bottleneck, and "s" made the engine
+# about 14% slower per frame (6.8 vs 6.0 ms on an M1 Pro, web-fast builds). Function names are kept so the
+# browser's profiler stays readable.
 [profile.web]
 inherits = "release"
-opt-level = "s"
+opt-level = 3
+strip = "debuginfo"
+
+# Quicker optimized web build for profiling and A/B timing: release opt-level without LTO or a single codegen unit,
+# so a rebuild after an engine change takes about a minute instead of the web profile's long fat-LTO link.
+[profile.web-fast]
+inherits = "release"
+opt-level = 3
+lto = "off"
+codegen-units = 16
+strip = "debuginfo"

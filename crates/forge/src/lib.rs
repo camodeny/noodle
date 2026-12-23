@@ -26,7 +26,10 @@ pub mod devtools;
 pub mod flat;
 pub mod interact;
 pub mod locomotion;
+pub mod particles;
+pub mod physics;
 pub mod scene;
+pub mod scenery;
 pub mod visuals;
 pub mod xr;
 
@@ -41,9 +44,10 @@ pub use bevy;
 pub mod prelude {
     pub use crate::flat::{FlatCamera, FlatSim};
     pub use crate::interact::{
-        Activated, Clicked, Grabbable, Grabbed, HandFocus, Held, InteractSettings, Released, XrClickable,
+        Activated, Clicked, GrabSuppressed, Grabbable, Grabbed, HandFocus, Held, InteractSettings, Released, XrClickable,
     };
     pub use crate::locomotion::Locomotion;
+    pub use crate::particles::{MAX_SPARKS, Mote, MoteField, MoteMotion, Spark, Sparks};
     pub use crate::scene::{SceneBody, SceneFile, SceneRoot as ForgeSceneRoot, SceneShape, SceneTag};
     pub use crate::xr::query::XrInput;
     pub use crate::xr::{
@@ -109,10 +113,9 @@ pub fn app(settings: ForgeSettings) -> App {
     #[cfg(target_family = "wasm")]
     {
         app.add_plugins(
+            // Forge drives the frame loop itself so WebXR can own it: the web build has no winit (see Cargo.toml).
             DefaultPlugins
                 .build()
-                // Forge drives the frame loop itself so WebXR can own it.
-                .disable::<bevy::winit::WinitPlugin>()
                 .set(WindowPlugin {
                     primary_window: Some(window),
                     ..default()
@@ -120,19 +123,28 @@ pub fn app(settings: ForgeSettings) -> App {
                 .set(AssetPlugin {
                     meta_check: bevy::asset::AssetMetaCheck::Never,
                     ..default()
-                }),
+                })
+                // Picking is compiled in because avian asks for it, but Forge never uses it, and each plugin adds
+                // systems that run every frame on the one thread.
+                .disable::<bevy::picking::input::PointerInputPlugin>()
+                .disable::<bevy::picking::PickingPlugin>()
+                .disable::<bevy::picking::InteractionPlugin>()
+                // Of the post-processing plugins, keep only MSAA writeback (a camera that doesn't clear its MSAA
+                // target needs it); bloom, motion blur, depth of field and the effect stack run per view for nothing.
+                .disable::<bevy::post_process::PostProcessPlugin>(),
         );
-        app.add_plugins(web::WebPlugin);
+        app.add_plugins((bevy::post_process::msaa_writeback::MsaaWritebackPlugin, web::WebPlugin));
     }
 
     app.add_plugins((
-        avian3d::prelude::PhysicsPlugins::default()
-            .set(avian3d::prelude::PhysicsInterpolationPlugin::interpolate_all()),
+        physics::ForgePhysicsPlugin,
         xr::XrCorePlugin,
         flat::FlatPlugin,
         interact::InteractPlugin,
         locomotion::LocomotionPlugin,
+        particles::ParticlesPlugin,
         scene::ScenePlugin,
+        scenery::SceneryPlugin,
         devtools::DevToolsPlugin,
     ));
     if settings.default_hands {

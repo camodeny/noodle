@@ -1,0 +1,51 @@
+# Direct spells on props, the grip/grab split, runestones, the sky, and the reset.
+raw move=0,0,0
+wait 80
+look 0.907 -0.32
+cast Transform.Grow
+wait 30
+cast Bind.Self
+wait 60
+look 0.55 -0.05
+wait 60
+shot SHOTS/tether.png
+cast
+wait 60
+look -0.603 -0.229
+cast Divide.Duplicate:3
+wait 60
+look -0.38 -0.207
+cast Break.Shatter
+wait 30
+look -1.046 -0.298
+cast Influence.Attract
+wait 10
+cast Force.Push^0.06,0
+wait 40
+look -0.75 -0.2
+wait 50
+shot SHOTS/prop-well.png
+look 0 -0.048
+cast Reveal.Properties
+wait 20
+shot SHOTS/runestone.png
+look 0 0.8
+cast Reveal.Hidden
+wait 60
+shot SHOTS/starfall.png
+# Grip while casting adjusts the spell and must not grab the crate under the crosshair.
+look 0.869 -0.26
+begin
+pairs Force.Push^0.08,0
+end
+wait 40
+# Grip when not casting grabs as usual.
+look 0.622 -0.27
+raw rmb=1
+wait 30
+raw rmb=0
+wait 20
+raw key=Tab:1
+raw key=Tab:0
+wait 30
+exit

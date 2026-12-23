@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Forge CLI. Usage: ./forge <command> [game] [flags]
 #
-#   web <game> [--release] [--port N]   Build for the browser (WebXR) and serve it with live updates
+#   web <game> [--https] [--release] [--port N]   Build for the browser (WebXR) and serve it with live updates
 #   build-web <game> [--release]        Build for the browser into dist/<game>
+#   build-web <game> --fast [--pkg N]   Optimized build with function names, quick to rebuild, into
+#                                       dist/<game>/pkg/<N> (default fast): load with ?pkg=N, for timing and profiling
 #   run <game> [--dev]                  Run natively (OpenXR, or desktop simulator)
 #   release <game>                      Max-perf native build -> dist/native/<game>
 #   quest <game> [--install]            Build an APK for Quest standalone (needs Android NDK)
@@ -16,23 +18,49 @@ cmd="${1:-help}"; shift || true
 die() { echo "forge: $*" >&2; exit 1; }
 need_game() { [[ -n "${1:-}" && -d "$ROOT/games/$1" ]] || die "unknown game '${1:-}'. Games: $(ls "$ROOT/games" | tr '\n' ' ')"; }
 
+# Shipping builds only. Optimize for speed, not size: -O3 took about 3% off engine time on an M1 Pro (5.19 -> 5.02 ms
+# per frame). -g keeps function names for the profiler. Install with `brew install binaryen`. Adds a minute or two.
+optimize_wasm() {
+  if command -v wasm-opt >/dev/null; then
+    echo "==> wasm-opt -O3"
+    wasm-opt -O3 -g --enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext \
+      --enable-mutable-globals --enable-reference-types --enable-multivalue -o "$1" "$1"
+  else
+    echo "==> wasm-opt not found, skipping (brew install binaryen): the build runs about 3% slower without it"
+  fi
+}
+
 build_web() {
   local game="$1"; shift
-  local profile="dev" dir="debug"
-  for a in "$@"; do [[ "$a" == "--release" ]] && profile="web" && dir="web"; done
+  local profile="dev" dir="debug" pkg="" prev=""
+  for a in "$@"; do
+    [[ "$a" == "--release" ]] && profile="web" && dir="web"
+    [[ "$a" == "--fast" ]] && profile="web-fast" && dir="web-fast" && pkg="${pkg:-fast}"
+    [[ "$prev" == "--pkg" ]] && pkg="$a"
+    prev="$a"
+  done
   rustup target list --installed | grep -q wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
   command -v wasm-bindgen >/dev/null || die "install wasm-bindgen: cargo install wasm-bindgen-cli --version 0.2.130"
   echo "==> cargo build ($profile) for wasm32"
+  # v0 symbol mangling keeps generic arguments in the wasm function names, so profiles name each Bevy system.
+  [[ "$profile" == "web-fast" ]] && export RUSTFLAGS="${RUSTFLAGS:-} -Csymbol-mangling-version=v0"
   (cd "$ROOT" && cargo build -p "$game" --target wasm32-unknown-unknown --profile "$profile" --config "profile.dev.debug=false")
   local out="$ROOT/dist/$game"
+  if [[ -n "$pkg" && -f "$out/index.html" ]]; then
+    # Side-by-side build next to the existing one: only replace pkg/<name>.
+    rm -rf "$out/pkg/$pkg"
+    wasm-bindgen --target web --no-typescript --out-dir "$out/pkg/$pkg" --out-name game "$ROOT/target/wasm32-unknown-unknown/$dir/$game.wasm"
+    [[ "$profile" == "web" ]] && optimize_wasm "$out/pkg/$pkg/game_bg.wasm"
+    # Assets are shared by every side-by-side build: refresh them so new shaders and textures are served.
+    [[ -d "$ROOT/games/$game/assets" ]] && rsync -a --delete "$ROOT/games/$game/assets/" "$out/assets/"
+    echo "==> built $out/pkg/$pkg ($(du -sh "$out/pkg/$pkg/game_bg.wasm" | cut -f1) wasm): load with ?pkg=$pkg"
+    return
+  fi
   rm -rf "$out"; mkdir -p "$out/pkg"
   echo "==> wasm-bindgen"
   wasm-bindgen --target web --no-typescript --out-dir "$out/pkg" --out-name game \
     "$ROOT/target/wasm32-unknown-unknown/$dir/$game.wasm"
-  if [[ "$profile" == "web" ]] && command -v wasm-opt >/dev/null; then
-    echo "==> wasm-opt -Oz"
-    wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int -o "$out/pkg/game_bg.wasm" "$out/pkg/game_bg.wasm"
-  fi
+  [[ "$profile" == "web" ]] && optimize_wasm "$out/pkg/game_bg.wasm"
   cp "$ROOT/web/"*.html "$ROOT/web/"*.js "$out/"
   [[ -d "$ROOT/games/$game/assets" ]] && cp -R "$ROOT/games/$game/assets" "$out/assets"
   sed -i.bak "s#<title>Forge</title>#<title>$game · Forge</title>#" "$out/index.html" && rm "$out/index.html.bak"
@@ -42,9 +70,23 @@ build_web() {
 case "$cmd" in
   web)
     need_game "${1:-}"; game="$1"; shift
-    port=8080; args=()
-    while [[ $# -gt 0 ]]; do case "$1" in --port) port="$2"; shift 2;; *) args+=("$1"); shift;; esac; done
+    port=8080; args=(); tls=false
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --port) port="$2"; shift 2;;
+        --https) tls=true; args+=("$1"); shift;;
+        --host) args+=("$1" "$2"); shift 2;;
+        *) args+=("$1"); shift;;
+      esac
+    done
+    if $tls; then
+      command -v node >/dev/null || die "--https requires Node.js"
+      command -v openssl >/dev/null || die "--https requires OpenSSL"
+    fi
     build_web "$game" "${args[@]+"${args[@]}"}"
+    if $tls; then
+      exec node "$ROOT/tools/devserver.mjs" "$game" --port "$port" "${args[@]}"
+    fi
     if [[ " ${args[*]-} " == *" --release "* ]] || ! command -v node >/dev/null; then
       echo "==> serving http://localhost:$port  (static; add ?emulate to test VR without a headset)"
       cd "$ROOT/dist/$game" && exec python3 -m http.server "$port"

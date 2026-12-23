@@ -22,7 +22,8 @@ Check dependency source in `~/.cargo/registry/src/*/<crate>-<ver>` instead of gu
     FORGE_SCRIPT="40:yaw=-0.245;40:pitch=-0.305;55:rmb=1;85:lmb=1;88:lmb=0;110:rmb=0;150:shot=/tmp/s.png;160:exit" \
     ../../target/debug/sandbox 2>&1 | grep "forge event"
   ```
-  (commands: yaw/pitch/lmb/rmb/key=KeyW:1/move=x,y,z/shot=path/exit; see devtools.rs). Rig spawns at (0,0,1.5), eye height 1.6.
+  (commands: yaw/pitch/lmb/rmb/key=KeyW:1 (any letter/digit, Space, Tab, arrows)/mouse=dx,dy/move=x,y,z/shot=path/exit;
+  see devtools.rs; game systems reading raw input in `PreUpdate` order `.after(forge::devtools::ScriptSystems)`). Rig spawns at (0,0,1.5), eye height 1.6.
   Native screenshots are black if the Mac's display is asleep; rely on `forge event:` log lines then.
 - Web: `./forge build-web sandbox && (cd dist/sandbox && python3 -m http.server 8765 &)` then
   `cd tools/webtest && npm i && node webtest.mjs "http://localhost:8765/?emulate&stereo" /tmp/web vr`

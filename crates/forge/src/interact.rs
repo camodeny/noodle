@@ -60,6 +60,12 @@ pub struct Released {
     pub velocity: Vec3,
 }
 
+/// Put this on an [`XrHand`] to stop that hand from starting grabs (it keeps holding whatever it holds).
+/// Games use it when the grip button means something else for a while, e.g. adjusting a spell mid-cast,
+/// so the same squeeze doesn't also pick things up.
+#[derive(Component, Clone, Copy, Debug, Default, Reflect)]
+pub struct GrabSuppressed;
+
 /// Marks an entity with a collider as a pointer-clickable button (menus, switches, UI panels).
 #[derive(Component, Clone, Debug, Default, Reflect)]
 pub struct XrClickable;
@@ -111,6 +117,7 @@ impl Plugin for InteractPlugin {
             .add_message::<Activated>()
             .add_message::<Clicked>()
             .register_type::<XrClickable>()
+            .register_type::<GrabSuppressed>()
             .add_observer(add_focus)
             .add_systems(Update, (update_focus, grab_release, click).chain())
             .add_systems(FixedUpdate, drive_held)
@@ -188,7 +195,7 @@ fn grab_release(
     mut commands: Commands,
     settings: Res<InteractSettings>,
     rig: Query<&GlobalTransform, With<XrRig>>,
-    mut hands: Query<(Entity, &XrHand, &HandState, &Transform, &mut HandFocus)>,
+    mut hands: Query<(Entity, &XrHand, &HandState, &Transform, &mut HandFocus, Has<GrabSuppressed>)>,
     velocities: Query<&PoseVelocity>,
     pointers: Query<(Entity, &XrPointer, &Transform)>,
     mut bodies: Query<(&Position, &Rotation, &Grabbable, Option<&Held>, &mut LinearVelocity, &mut AngularVelocity)>,
@@ -201,7 +208,7 @@ fn grab_release(
 ) {
     let Ok(rig) = rig.single() else { return };
     let mut steals = Vec::new();
-    for (hand_entity, hand, state, hand_tf, mut focus) in &mut hands {
+    for (hand_entity, hand, state, hand_tf, mut focus, suppressed) in &mut hands {
         let side = hand.0;
         // Release.
         if let Some(held) = focus.holding
@@ -233,6 +240,7 @@ fn grab_release(
         }
         // Grab.
         if focus.holding.is_none()
+            && !suppressed
             && state.squeeze.just_pressed()
             && let Some(target) = focus.hover
             && let Ok((obj_pos, obj_rot, grab, prev, _, _)) = bodies.get(target)
@@ -271,7 +279,7 @@ fn grab_release(
     }
     // Hand-to-hand transfer: the other hand lets go.
     for (side, entity) in steals {
-        for (_, hand, _, _, mut focus) in &mut hands {
+        for (_, hand, _, _, mut focus, _) in &mut hands {
             if hand.0 == side && focus.holding == Some(entity) {
                 focus.holding = None;
             }

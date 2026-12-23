@@ -1,0 +1,15 @@
+# Build the flying platform, ride it up, walk it over the meadow.
+wait 60
+look 0 -0.45
+cast Create.Stone Shape.Plane Bind.Self
+wait 40
+shot SHOTS/platform-made.png
+look 0 -1.35
+cast Force.Lift^+0.25
+wait 150
+look 0.4 -0.25
+shot SHOTS/platform-up.png
+key KeyW 90
+wait 30
+shot SHOTS/platform-flying.png
+exit

@@ -9,19 +9,36 @@ license.workspace = true
 default = []
 # Hot-reload assets from disk while the game runs (native dev builds).
 dev = ["bevy/file_watcher"]
+# Audio in the web build (native builds always have it). Off by default on the web: Bevy's audio output keeps a
+# WebAudio stream fed from the main thread every frame even when nothing plays.
+audio = ["bevy/bevy_audio", "bevy/vorbis"]
 
 [dependencies]
-bevy = { workspace = true, features = ["default"] }
+# Features are per target below. Bevy's derive macros find `bevy` by reading this section, so it stays listed here.
+bevy.workspace = true
 bevy_mod_xr.workspace = true
 avian3d.workspace = true
 serde.workspace = true
 ron.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+bevy = { workspace = true, features = ["default", "jpeg"] }
 bevy_mod_openxr = { workspace = true, features = ["window_support"] }
 openxr = "0.21.1"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+# The web build takes only the Bevy parts Forge and its games use. Each plugin left out is a few to a few dozen
+# systems that ran every frame for nothing (audio, gamepads, sprites/2D, picking, animation, UI widgets, anti-aliasing,
+# BSN scenes), and on wasm every one of them runs on the single thread that also renders.
+# Kept: 3D rendering (PBR, lights, shadows, fog, tonemapping LUTs), gizmos, UI + text (games bake labels and panels
+# with UI cameras), glTF models with world serialization (Forge scenes), PNG/KTX2 images.
+bevy = { workspace = true, features = [
+  "std", "async_executor", "bevy_asset", "bevy_log", "reflect_auto_register", "webgl2",
+  "bevy_window", "bevy_camera", "bevy_color", "bevy_image", "bevy_mesh", "bevy_shader", "bevy_material",
+  "bevy_render", "bevy_core_pipeline", "bevy_post_process", "bevy_pbr", "bevy_light", "bevy_mikktspace",
+  "bevy_gizmos", "bevy_gizmos_render", "bevy_text", "default_font", "bevy_ui", "bevy_ui_render",
+  "bevy_gltf", "bevy_world_serialization", "png", "jpeg", "hdr", "ktx2", "zstd_rust", "tonemapping_luts",
+] }
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 raw-window-handle = "0.6"
@@ -33,4 +50,4 @@ web-sys = { workspace = true, features = [
 
 [target.'cfg(target_os = "android")'.dependencies]
 # cargo-apk packages a NativeActivity.
-bevy = { workspace = true, features = ["default", "android-native-activity"] }
+bevy = { workspace = true, features = ["default", "jpeg", "android-native-activity"] }
