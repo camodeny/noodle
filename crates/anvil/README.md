@@ -26,6 +26,8 @@ cd tools/webtest && npm i && node anvil-live.mjs   # edits code, a shader and a 
 - **Work only when needed.** The shadow map redraws only when a caster moves; resting bodies sleep.
 - **Highest refresh rate it can hold.** Starts at the headset's maximum (up to 120 Hz) and steps down if frames drop.
   `?hz=90` sets a lower ceiling, which saves battery.
+- **Physics four pairs at a time.** Contacts are solved in SIMD blocks of four pairs that share no moving body, and
+  unchanged contacts are reused. `tools/webtest/anvil-step.mjs old.wasm new.wasm` compares two builds steadily.
 - **Few calls.** About 150 WebGL calls for the sandbox.
 
 ## Measured (M1 Pro, headless Chrome, emulated Quest, 3360x1760)
@@ -53,7 +55,7 @@ own, which is much faster than a Quest's, so read the GPU rows as shapes, not pr
 
 | | amount | CPU, 4x slower | GPU (Mac) |
 |---|---|---|---|
-| Awake, touching physics boxes | 250 / 500 / 1,000 | 4.3 / 9.1 / 35 | small |
+| Awake, touching physics boxes | 500 / 1,000 / 2,000 | 3.6 / 6.6 / 19 | small |
 | Moving objects | 5,000 / 20,000 / 50,000 | 1.6 / 5.8 / 14.5 | 3.5 / 3.9 / 5.9 |
 | Different meshes in view | 500 / 1,000 / 2,000 | 1.3 / 2.6 / 4.9 | 8.7 / 8.1 / 11.3 |
 | Particles | 10,000 / 50,000 / 100,000 | 0.3 / 1.5 / 2.9 | 2.5 / 3.3 / 5.1 |

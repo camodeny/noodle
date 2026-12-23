@@ -15,6 +15,7 @@ pub mod render;
 pub mod ron;
 pub mod scene;
 pub mod shape;
+pub mod simd;
 
 pub mod prelude {
     pub use crate::app::*;
