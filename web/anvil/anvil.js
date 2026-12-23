@@ -5,7 +5,7 @@
 
 const VIEWS = 8, HEAD = 56, HANDS = 64;
 
-export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUrl, dev = false, xrScale = 1, mvTest = false }) {
+export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUrl, dev = false, xrScale = 1, maxHz = 120, mvTest = false }) {
   const gl = canvas.getContext('webgl2', {
     xrCompatible: true, antialias: true, alpha: false, stencil: false, powerPreference: 'high-performance',
   });
@@ -313,6 +313,21 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
     ui.vrButton.onclick = () => (state.session ? state.session.end() : enterVR());
   }
 
+  // Start at the headset's highest refresh rate. If the game can't hold it, a steady lower rate looks far better than
+  // a high one with dropped frames, so step down.
+  let rates = [], hz = 0, slow = 0;
+  async function nextRate(session) {
+    if (!rates.length) return;
+    hz = rates.shift(); slow = 0;
+    await session.updateTargetFrameRate(hz).catch((e) => report(`${hz} Hz refused: ${e}`));
+    report(`asked for ${hz} Hz, running at ${session.frameRate ?? '?'} Hz`);
+  }
+  function holdRate(fps) {
+    slow = fps < hz * 0.95 ? slow + 1 : 0;
+    // Two bad stretches in a row, so one hitch while loading doesn't count.
+    if (slow >= 2 && rates.length && state.session) nextRate(state.session);
+  }
+
   async function enterVR() {
     wakeAudio();
     let session;
@@ -323,9 +338,8 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
       await gl.makeXRCompatible();
       xr = (await multiviewTarget(session)) ?? (await plainTarget(session));
       xr.space = await session.requestReferenceSpace('local-floor');
-      // 90 Hz if there is one. Higher rates halve the time budget for little gain on standalone hardware.
-      const rate = Math.max(0, ...[...(session.supportedFrameRates ?? [])].filter((r) => r <= 90));
-      if (rate) await session.updateTargetFrameRate(rate).catch(() => {});
+      rates = [...(session.supportedFrameRates ?? [])].filter((r) => r >= 72 && r <= maxHz).sort((x, y) => y - x);
+      await nextRate(session);
     } catch (e) {
       console.error('anvil: could not enter VR', e);
       report(`could not enter VR: ${e}`);
@@ -483,7 +497,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
         const s = game.stats();
         const frame = gaps.reduce((a, b) => a + b, 0) / gaps.length;
         state.stats = { mode: state.mode, fps: 1000 / frame, cpu: mid(cpu, 0.5), cpu95: mid(cpu, 0.95), gpu: mid(gpu, 0.5), worst: mid(gaps, 0.99), draws: s[0], triangles: s[2], awake: s[5], bodies: s[4] };
-        if (state.session) report(this.line(state.stats));
+        if (state.session) { report(this.line(state.stats)); holdRate(state.stats.fps); }
         cpu = []; gaps = []; gpu = [];
       },
       line: (s) => `${s.mode} | ${s.fps.toFixed(1)} fps, engine ${s.cpu.toFixed(2)} ms (95%: ${s.cpu95.toFixed(2)}), gpu ${Number.isNaN(s.gpu) ? 'n/a' : s.gpu.toFixed(2) + ' ms'}, slowest frame ${s.worst.toFixed(1)} ms, ${s.draws} draws, ${s.triangles} tris, ${s.awake}/${s.bodies} bodies awake`,

@@ -24,6 +24,8 @@ cd tools/webtest && npm i && node anvil-live.mjs   # edits code, a shader and a 
 - **Few draws.** All copies of a mesh are one instanced draw whatever their materials; static scenery is merged.
 - **No post-processing.** Lighting, tone mapping and gamma are one shader, so the image never leaves tile memory.
 - **Work only when needed.** The shadow map redraws only when a caster moves; resting bodies sleep.
+- **Highest refresh rate it can hold.** Starts at the headset's maximum (up to 120 Hz) and steps down if frames drop.
+  `?hz=90` sets a lower ceiling, which saves battery.
 - **Few calls.** About 150 WebGL calls for the sandbox.
 
 ## Measured (M1 Pro, headless Chrome, emulated Quest, 3360x1760)

@@ -44,6 +44,7 @@
       window.forge = await startAnvil({
         canvas: $('forge-canvas'), ui, dev: !!dev, mvTest,
         wasmUrl: dev?.url ?? './game.wasm',
+        maxHz: Number(params.get('hz')) || 120,
         xrScale: Number(params.get('scale')) || 1,
       });
     } catch (e) {
