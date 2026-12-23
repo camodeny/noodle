@@ -9,6 +9,7 @@ pub mod input;
 pub mod interact;
 pub mod math;
 pub mod mesh;
+pub mod particles;
 pub mod physics;
 pub mod render;
 pub mod ron;
@@ -20,6 +21,7 @@ pub mod prelude {
     pub use crate::input::*;
     pub use crate::math::*;
     pub use crate::mesh::Mesh;
+    pub use crate::particles::*;
     pub use crate::physics::*;
     pub use crate::render::*;
     pub use crate::shape::Shape;

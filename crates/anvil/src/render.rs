@@ -12,6 +12,7 @@ use crate::ecs::World;
 use crate::host;
 use crate::math::*;
 use crate::mesh::*;
+use crate::particles::Sprite;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshId(u32);
@@ -173,6 +174,7 @@ pub struct RenderStats {
 struct Programs {
     mesh: u32,
     sky: u32,
+    particle: u32,
 }
 
 #[derive(Default)]
@@ -211,6 +213,7 @@ pub struct Renderer {
     pub cube: MeshId,
     pub sphere: MeshId,
     sphere_lod: MeshId,
+    quad: MeshId,
     pub cylinder: MeshId,
     data: Mesh,
     meshes: Vec<Slice>,
@@ -289,6 +292,7 @@ impl Default for Renderer {
             cube: MeshId(0),
             sphere: MeshId(0),
             sphere_lod: MeshId(0),
+            quad: MeshId(0),
             cylinder: MeshId(0),
             data: Mesh::default(),
             meshes: Vec::new(),
@@ -322,6 +326,7 @@ impl Default for Renderer {
         r.sphere = r.add_mesh(&Mesh::unit_sphere(16));
         r.sphere_lod = r.add_mesh(&Mesh::unit_sphere(6));
         r.cylinder = r.add_mesh(&Mesh::unit_cylinder(24));
+        r.quad = r.add_mesh(&Mesh::quad());
         r
     }
 }
@@ -432,7 +437,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn render(&mut self, world: &mut World, views: &[View], focus: Vec3, multiview: bool) {
+    pub(crate) fn render(&mut self, world: &mut World, views: &[View], focus: Vec3, multiview: bool, sprites: &[Sprite]) {
         if self.rebake {
             self.bake(world);
         }
@@ -547,13 +552,15 @@ impl Renderer {
             host::buffer_data(host::ELEMENT_ARRAY_BUFFER, i.as_ptr(), i.len(), host::STATIC_DRAW);
         }
         let (vao, stream) = self.streams[self.frame];
-        let inst = host::bytes(&self.staging);
+        let (inst, dots) = (host::bytes(&self.staging), host::bytes(sprites));
+        let total = inst.len() + dots.len();
         host::bind_buffer(host::ARRAY_BUFFER, stream);
-        if self.stream_size[self.frame] < inst.len() {
-            self.stream_size[self.frame] = inst.len().next_power_of_two().max(16384);
+        if self.stream_size[self.frame] < total {
+            self.stream_size[self.frame] = total.next_power_of_two().max(16384);
             host::buffer_size(host::ARRAY_BUFFER, self.stream_size[self.frame], host::DYNAMIC_DRAW);
         }
         host::buffer_sub_data(host::ARRAY_BUFFER, 0, inst.as_ptr(), inst.len());
+        host::buffer_sub_data(host::ARRAY_BUFFER, inst.len(), dots.as_ptr(), dots.len());
         let ub = [u];
         let ub = host::bytes(&ub);
         host::bind_buffer(host::UNIFORM_BUFFER, self.ubo);
@@ -575,6 +582,7 @@ impl Renderer {
         let p = slot.get_or_insert_with(|| Programs {
             mesh: program(include_str!("shaders/mesh.vert"), include_str!("shaders/mesh.frag"), multiview),
             sky: program(include_str!("shaders/sky.vert"), include_str!("shaders/sky.frag"), multiview),
+            particle: program(include_str!("shaders/particle.vert"), include_str!("shaders/particle.frag"), multiview),
         });
         for view in 0..if multiview { 1 } else { views.len() as i32 } {
             host::begin_main(view);
@@ -590,8 +598,21 @@ impl Renderer {
                 host::set_view(p.sky, view);
             }
             host::draw_fullscreen();
-            host::state(0);
             self.stats.draws += 1;
+            if !sprites.is_empty() {
+                // See-through things go last. One draw for all of them, glowing and smoky alike.
+                host::state(2);
+                host::use_program(p.particle);
+                if !multiview {
+                    host::set_view(p.particle, view);
+                }
+                let (stride, quad) = (std::mem::size_of::<Sprite>() as u32, self.meshes[self.quad.0 as usize]);
+                host::attrib(3, 4, host::FLOAT, 0, stride, inst.len(), 1);
+                host::attrib(6, 4, host::UNSIGNED_BYTE, 1, stride, inst.len() + 16, 1);
+                host::draw(quad.count, quad.first as usize * 4, sprites.len() as u32);
+                self.stats.draws += 1;
+            }
+            host::state(0);
         }
         host::bind_vao(0);
     }

@@ -89,6 +89,7 @@ struct SolverBody {
     inv_i: Mat3,
 }
 
+/// One direction in which a pair of bodies is constrained: the angular halves, already multiplied out.
 #[derive(Clone, Copy, Default)]
 struct Row {
     ra: Vec3,
@@ -98,27 +99,46 @@ struct Row {
     mass: f32,
     impulse: f32,
 }
+#[derive(Clone, Copy, Default)]
+struct PointRow {
+    row: Row,
+    sep: f32,
+    approach: f32,
+    peak: f32,
+}
+/// Everything between one pair of bodies. Each corner pushes on its own, but friction acts once, at the middle, plus a
+/// resistance to twisting. That is about half the work of giving every corner its own friction, and looks the same.
 #[derive(Clone, Copy)]
-struct ContactRow {
+struct Touch {
     a: u32,
     b: u32,
     n: Vec3,
     t: [Vec3; 2],
-    normal: Row,
+    count: usize,
+    points: [PointRow; 4],
     tangent: [Row; 2],
-    sep: f32,
+    twist_mass: f32,
+    twist: f32,
+    /// How far the corners are from the middle: the lever that twisting friction works with.
+    spread: f32,
     friction: f32,
     restitution: f32,
-    approach: f32,
-    peak: f32,
 }
 
+/// What is remembered about a pair from one step to the next.
 #[derive(Clone, Copy, Default)]
 struct Cached {
-    count: usize,
-    /// Contact position in body A's frame, normal impulse and world friction impulse.
-    points: [(Vec3, f32, Vec3); 4],
     stamp: u32,
+    count: usize,
+    /// B's pose as seen from A when the contact points were found.
+    rel: Transform,
+    /// In A's frame.
+    normal: Vec3,
+    /// The touching spots on each body, in that body's own frame, and the push at each.
+    points: [(Vec3, Vec3, f32); 4],
+    /// Friction, in the world.
+    drag: Vec3,
+    twist: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,15 +162,19 @@ pub struct Impact {
 pub struct Physics {
     pub bodies: Vec<BodyState>,
     free: Vec<BodyId>,
+    /// Removed since the last step.
+    dead: Vec<BodyId>,
     pub gravity: Vec3,
-    pub substeps: u32,
+    /// Solver steps per second. Higher is stiffer and costs more; the default holds tall stacks.
+    pub substep_rate: f32,
     pub impacts: Vec<Impact>,
     order: Vec<BodyId>,
     cache: FxMap<u64, Cached>,
-    rows: Vec<ContactRow>,
+    touches: Vec<Touch>,
     solver: Vec<SolverBody>,
     pairs: Vec<(BodyId, BodyId)>,
     islands: Vec<u32>,
+    woken: Vec<BodyId>,
     stamp: u32,
 }
 
@@ -162,15 +186,17 @@ impl Default for Physics {
         Physics {
             bodies: Vec::new(),
             free: Vec::new(),
+            dead: Vec::new(),
             gravity: vec3(0.0, -9.81, 0.0),
-            substeps: 4,
+            substep_rate: 240.0,
             impacts: Vec::new(),
             order: Vec::new(),
             cache: Default::default(),
-            rows: Vec::new(),
+            touches: Vec::new(),
             solver: Vec::new(),
             pairs: Vec::new(),
             islands: Vec::new(),
+            woken: Vec::new(),
             stamp: 0,
         }
     }
@@ -224,9 +250,20 @@ impl Physics {
         self.wake_near(aabb.0, aabb.1);
         self.bodies[id as usize].used = false;
         self.bodies[id as usize].entity = None;
-        self.order.retain(|o| *o != id);
-        self.cache.retain(|k, _| (k >> 32) as u32 != id && *k as u32 != id);
-        self.free.push(id);
+        self.dead.push(id);
+    }
+    /// Tidy up after removals, all at once.
+    fn bury(&mut self) {
+        if self.dead.is_empty() {
+            return;
+        }
+        let bodies = &self.bodies;
+        self.order.retain(|o| bodies[*o as usize].used);
+        self.cache.retain(|k, _| bodies[(k >> 32) as usize].used && bodies[*k as u32 as usize].used);
+        self.free.append(&mut self.dead);
+        let keep = self.bodies.iter().rposition(|b| b.used).map_or(0, |i| i + 1);
+        self.bodies.truncate(keep);
+        self.free.retain(|f| (*f as usize) < keep);
     }
     fn wake_near(&mut self, lo: Vec3, hi: Vec3) {
         let pad = Vec3::splat(0.05);
@@ -252,7 +289,7 @@ impl Physics {
         b.refresh(0.0);
     }
     pub fn contacts(&self) -> usize {
-        self.rows.len()
+        self.touches.iter().map(|t| t.count).sum()
     }
     /// Bodies in total, and moving ones that are awake.
     pub fn count(&self) -> (usize, usize) {
@@ -296,6 +333,7 @@ impl Physics {
     }
 
     pub fn step(&mut self, dt: f32) {
+        self.bury();
         self.stamp = self.stamp.wrapping_add(1);
         for b in self.bodies.iter_mut().filter(|b| b.used && b.kind != BodyKind::Static && !b.asleep) {
             b.refresh(dt);
@@ -340,154 +378,177 @@ impl Physics {
     }
 
     fn collide(&mut self, dt: f32) {
-        self.rows.clear();
+        self.touches.clear();
         self.solver.clear();
-        self.solver.extend(self.bodies.iter().map(|b| SolverBody {
+        let solver_body = |b: &BodyState| SolverBody {
             vel: b.vel,
             ang: b.ang,
             inv_mass: b.inv_mass,
-            inv_i: if b.used && b.inv_mass > 0.0 && !b.asleep { Mat3::rotated_diag(&b.r, b.inv_inertia_local) } else { Mat3::ZERO },
+            inv_i: Mat3::rotated_diag(&b.r, b.inv_inertia_local),
             ..Default::default()
+        };
+        // A sleeping body acts as a wall until something wakes it.
+        self.solver.extend(self.bodies.iter().map(|b| if b.inv_mass > 0.0 && b.used && !b.asleep { solver_body(b) } else {
+            SolverBody { vel: b.vel, ang: b.ang, ..Default::default() }
         }));
-        let mut woken = Vec::new();
         for &(ia, ib) in &self.pairs {
             let (a, b) = (&self.bodies[ia as usize], &self.bodies[ib as usize]);
-            // Look ahead by the approach speed so fast things can't pass through thin ones.
-            let margin = 0.01 + (a.vel - b.vel).len() * dt;
-            let (pa, pb) = (Pose { p: a.pos, r: a.r }, Pose { p: b.pos, r: b.r });
-            let Some(m) = collide(&a.shape, &pa, &b.shape, &pb, margin) else { continue };
-            for (id, x, other) in [(ia, a, b), (ib, b, a)] {
-                if x.asleep && (other.vel.len2() > 0.01 || other.keep_awake) {
-                    woken.push(id);
-                }
-            }
             let key = (ia as u64) << 32 | ib as u64;
             let old = self.cache.get(&key).copied().unwrap_or_default();
-            let t0 = m.normal.any_perp();
-            let t = [t0, m.normal.cross(t0)];
-            // A sleeping body acts as a wall until it is woken.
-            let mass_of = |id: u32, x: &BodyState| {
-                if x.asleep && !woken.contains(&id) { (0.0, Mat3::ZERO) } else { (x.inv_mass, Mat3::rotated_diag(&x.r, x.inv_inertia_local)) }
-            };
-            let ((ma, ina), (mb, inb)) = (mass_of(ia, a), mass_of(ib, b));
-            self.solver[ia as usize].inv_mass = ma;
-            self.solver[ia as usize].inv_i = ina;
-            self.solver[ib as usize].inv_mass = mb;
-            self.solver[ib as usize].inv_i = inb;
-            for p in &m.points[..m.count] {
-                let (ra, rb) = (p.pos - a.pos, p.pos - b.pos);
-                let row = |axis: Vec3| {
-                    let (xa, xb) = (ra.cross(axis), rb.cross(axis));
-                    let (ia, ib) = (ina * xa, inb * xb);
-                    let k = ma + mb + ia.dot(xa) + ib.dot(xb);
-                    Row { ra: xa, rb: xb, ia, ib, mass: if k > 0.0 { 1.0 / k } else { 0.0 }, impulse: 0.0 }
-                };
-                let (mut normal, mut tangent) = (row(m.normal), [row(t[0]), row(t[1])]);
-                // Start from last step's answer for the same point.
-                let local = a.r.tmul(ra);
-                if let Some(c) = old.points[..old.count].iter().find(|c| (c.0 - local).len2() < 0.0004) {
-                    normal.impulse = c.1;
-                    tangent[0].impulse = c.2.dot(t[0]);
-                    tangent[1].impulse = c.2.dot(t[1]);
+            let rel = Transform { pos: a.r.tmul(b.pos - a.pos), rot: a.rot.conj() * b.rot, scale: Vec3::ONE };
+            let mut new = Cached { rel, stamp: self.stamp, drag: old.drag, twist: old.twist, ..Default::default() };
+            let turn = rel.rot.x * old.rel.rot.x + rel.rot.y * old.rel.rot.y + rel.rot.z * old.rel.rot.z + rel.rot.w * old.rel.rot.w;
+            if old.count > 0 && (rel.pos - old.rel.pos).len2() < 0.001 * 0.001 && turn.abs() > 0.999_99 {
+                // The pair has barely moved against each other: the same spots are touching.
+                new = Cached { stamp: self.stamp, ..old };
+            } else {
+                // Look ahead by the approach speed so fast things can't pass through thin ones.
+                let margin = 0.01 + (a.vel - b.vel).len() * dt;
+                let (pa, pb) = (Pose { p: a.pos, r: a.r }, Pose { p: b.pos, r: b.r });
+                let Some(m) = collide(&a.shape, &pa, &b.shape, &pb, margin) else { continue };
+                new.count = m.count;
+                new.normal = a.r.tmul(m.normal);
+                for (p, out) in m.points[..m.count].iter().zip(&mut new.points) {
+                    let half = m.normal * (p.sep * 0.5);
+                    let la = a.r.tmul(p.pos - half - a.pos);
+                    // Start from last step's answer for the same point.
+                    let push = old.points[..old.count].iter().find(|o| (o.0 - la).len2() < 0.0004).map_or(0.0, |o| o.2);
+                    *out = (la, b.r.tmul(p.pos + half - b.pos), push);
                 }
-                let rel = (b.vel + b.ang.cross(rb)) - (a.vel + a.ang.cross(ra));
-                self.rows.push(ContactRow {
-                    a: ia,
-                    b: ib,
-                    n: m.normal,
-                    t,
-                    normal,
-                    tangent,
-                    sep: p.sep,
-                    friction: (a.friction * b.friction).sqrt(),
-                    restitution: a.restitution.max(b.restitution),
-                    approach: rel.dot(m.normal),
-                    peak: 0.0,
-                });
             }
+
+            let n = a.r * new.normal;
+            let t0 = n.any_perp();
+            for (id, x, other) in [(ia, a, b), (ib, b, a)] {
+                let s = &mut self.solver[id as usize];
+                if x.asleep && s.inv_mass == 0.0 && (other.vel.len2() > 0.01 || other.keep_awake) {
+                    *s = solver_body(x);
+                    self.woken.push(id);
+                }
+            }
+            let (sa, sb) = (self.solver[ia as usize], self.solver[ib as usize]);
+            let row = |arm_a: Vec3, arm_b: Vec3, axis: Vec3, impulse: f32| {
+                let (ra, rb) = (arm_a.cross(axis), arm_b.cross(axis));
+                let (ia, ib) = (sa.inv_i * ra, sb.inv_i * rb);
+                let k = sa.inv_mass + sb.inv_mass + ia.dot(ra) + ib.dot(rb);
+                Row { ra, rb, ia, ib, mass: if k > 0.0 { 1.0 / k } else { 0.0 }, impulse }
+            };
+            let mut points = [PointRow::default(); 4];
+            let mut mid = Vec3::ZERO;
+            for (p, out) in new.points[..new.count].iter().zip(&mut points) {
+                let (on_a, on_b) = (a.pos + a.r * p.0, b.pos + b.r * p.1);
+                let at = (on_a + on_b) * 0.5;
+                mid += at;
+                let (arm_a, arm_b) = (at - a.pos, at - b.pos);
+                *out = PointRow {
+                    row: row(arm_a, arm_b, n, p.2),
+                    sep: (on_b - on_a).dot(n),
+                    approach: ((b.vel + b.ang.cross(arm_b)) - (a.vel + a.ang.cross(arm_a))).dot(n),
+                    peak: 0.0,
+                };
+            }
+            mid *= 1.0 / new.count as f32;
+            let t = [t0, n.cross(t0)];
+            let k = n.dot(sa.inv_i * n) + n.dot(sb.inv_i * n);
+            self.touches.push(Touch {
+                a: ia,
+                b: ib,
+                n,
+                t,
+                count: new.count,
+                points,
+                tangent: t.map(|t| row(mid - a.pos, mid - b.pos, t, new.drag.dot(t))),
+                twist_mass: if k > 0.0 { 1.0 / k } else { 0.0 },
+                twist: new.twist,
+                spread: new.points[..new.count].iter().map(|p| (a.pos + a.r * p.0 - mid).len()).sum::<f32>() / new.count as f32,
+                friction: (a.friction * b.friction).sqrt(),
+                restitution: a.restitution.max(b.restitution),
+            });
+            self.cache.insert(key, new);
         }
-        for id in woken {
+        for id in self.woken.drain(..) {
             self.bodies[id as usize].wake();
         }
     }
 
     fn solve(&mut self, dt: f32) {
-        let h = dt / self.substeps as f32;
+        // Fewer substeps per frame at higher frame rates: what matters is how many there are each second.
+        let substeps = (dt * self.substep_rate - 0.01).ceil().clamp(2.0, 8.0);
+        let h = dt / substeps;
         // Soft contact: a stiff, heavily damped spring that eases out overlap without popping.
         let omega = std::f32::consts::TAU * (0.25 / h).min(60.0);
         let a1 = 20.0 + h * omega;
         let a2 = h * omega * a1;
-        let (bias_rate, mass_scale, impulse_scale) = (omega / a1, a2 / (1.0 + a2), 1.0 / (1.0 + a2));
+        let soft = (omega / a1, a2 / (1.0 + a2), 1.0 / (1.0 + a2));
         let inv_h = 1.0 / h;
 
-        for _ in 0..self.substeps {
+        for _ in 0..substeps as u32 {
             for (s, b) in self.solver.iter_mut().zip(&self.bodies) {
-                if s.inv_mass > 0.0 && !b.asleep {
+                if s.inv_mass > 0.0 {
                     s.vel += self.gravity * (b.gravity * h);
                     s.ang *= 1.0 / (1.0 + h * 0.5);
                 }
             }
-            for r in &self.rows {
-                let p = r.n * r.normal.impulse + r.t[0] * r.tangent[0].impulse + r.t[1] * r.tangent[1].impulse;
-                let ga = r.normal.ia * r.normal.impulse + r.tangent[0].ia * r.tangent[0].impulse + r.tangent[1].ia * r.tangent[1].impulse;
-                let gb = r.normal.ib * r.normal.impulse + r.tangent[0].ib * r.tangent[0].impulse + r.tangent[1].ib * r.tangent[1].impulse;
-                let a = &mut self.solver[r.a as usize];
-                a.vel -= p * a.inv_mass;
-                a.ang -= ga;
-                let b = &mut self.solver[r.b as usize];
-                b.vel += p * b.inv_mass;
-                b.ang += gb;
+            for t in &self.touches {
+                let (mut a, mut b) = (self.solver[t.a as usize], self.solver[t.b as usize]);
+                for p in &t.points[..t.count] {
+                    push(&mut a, &mut b, t.n, &p.row, p.row.impulse);
+                }
+                for k in 0..2 {
+                    push(&mut a, &mut b, t.t[k], &t.tangent[k], t.tangent[k].impulse);
+                }
+                a.ang -= a.inv_i * (t.n * t.twist);
+                b.ang += b.inv_i * (t.n * t.twist);
+                store(&mut self.solver, t, &a, &b);
             }
-            Self::iterate(&mut self.rows, &mut self.solver, Some((bias_rate, mass_scale, impulse_scale)), inv_h);
+            Self::iterate(&mut self.touches, &mut self.solver, Some(soft), inv_h);
             for (s, b) in self.solver.iter_mut().zip(&self.bodies) {
-                if b.kind != BodyKind::Static && !b.asleep {
+                if b.kind != BodyKind::Static {
                     s.dp += s.vel * h;
                     s.dq += s.ang * h;
                 }
             }
             // Second pass without the push-out spring, so it never adds energy.
-            Self::iterate(&mut self.rows, &mut self.solver, None, inv_h);
+            Self::iterate(&mut self.touches, &mut self.solver, None, inv_h);
         }
 
-        for r in &mut self.rows {
-            if r.restitution == 0.0 || r.approach > -0.6 || r.peak == 0.0 {
+        for t in &mut self.touches {
+            if t.restitution == 0.0 {
                 continue;
             }
-            let (a, b) = (self.solver[r.a as usize], self.solver[r.b as usize]);
-            let vn = r.n.dot(b.vel - a.vel) + r.normal.rb.dot(b.ang) - r.normal.ra.dot(a.ang);
-            let add = (-r.normal.mass * (vn + r.restitution * r.approach)).max(-r.normal.impulse);
-            r.normal.impulse += add;
-            apply(&mut self.solver, r.a, r.b, r.n, &r.normal, add);
+            let (mut a, mut b) = (self.solver[t.a as usize], self.solver[t.b as usize]);
+            for p in &mut t.points[..t.count] {
+                if p.approach < -0.6 && p.peak > 0.0 {
+                    let vn = t.n.dot(b.vel - a.vel) + p.row.rb.dot(b.ang) - p.row.ra.dot(a.ang);
+                    let add = (-p.row.mass * (vn + t.restitution * p.approach)).max(-p.row.impulse);
+                    p.row.impulse += add;
+                    push(&mut a, &mut b, t.n, &p.row, add);
+                }
+            }
+            store(&mut self.solver, t, &a, &b);
         }
 
         // Remember impulses for the next step, and note hard hits.
-        let stamp = self.stamp;
-        let mut last = u64::MAX;
-        for r in &self.rows {
-            let key = (r.a as u64) << 32 | r.b as u64;
-            let c = self.cache.entry(key).or_default();
-            if key != last {
-                *c = Cached { stamp, ..Default::default() };
-                if r.approach < -0.8 && r.peak > 0.0 {
-                    let a = &self.bodies[r.a as usize];
-                    let point = a.pos + r.n * a.shape.world_half(&a.r).max_element().min(0.2);
-                    self.impacts.push(Impact { a: r.a, b: r.b, point, speed: -r.approach });
-                }
+        for t in &self.touches {
+            let c = self.cache.get_mut(&((t.a as u64) << 32 | t.b as u64)).unwrap();
+            for (p, out) in t.points[..t.count].iter().zip(&mut c.points) {
+                out.2 = p.row.impulse;
             }
-            last = key;
-            if c.count < 4 {
-                let a = &self.bodies[r.a as usize];
-                // `ra x n` alone can't give the arm back, so it is stored via the contact position below.
-                c.points[c.count] = (a.r.tmul(arm(r)), r.normal.impulse, r.t[0] * r.tangent[0].impulse + r.t[1] * r.tangent[1].impulse);
-                c.count += 1;
+            c.drag = t.t[0] * t.tangent[0].impulse + t.t[1] * t.tangent[1].impulse;
+            c.twist = t.twist;
+            let hit = t.points[..t.count].iter().enumerate().filter(|(_, p)| p.peak > 0.0).min_by(|x, y| x.1.approach.total_cmp(&y.1.approach));
+            if let Some((i, p)) = hit
+                && p.approach < -0.8
+            {
+                let a = &self.bodies[t.a as usize];
+                self.impacts.push(Impact { a: t.a, b: t.b, point: a.pos + a.r * c.points[i].0, speed: -p.approach });
             }
         }
-        let bodies = &self.bodies;
+        let (bodies, stamp) = (&self.bodies, self.stamp);
         self.cache.retain(|k, c| {
             c.stamp == stamp || {
-                let (a, b) = (&bodies[(k >> 32) as usize], &bodies[*k as u32 as usize]);
-                let idle = |b: &BodyState| b.asleep || b.kind == BodyKind::Static;
-                idle(a) && idle(b)
+                let idle = |i: u32| bodies[i as usize].asleep || bodies[i as usize].kind == BodyKind::Static;
+                idle((k >> 32) as u32) && idle(*k as u32)
             }
         });
 
@@ -508,34 +569,50 @@ impl Physics {
     }
 
     #[inline]
-    fn iterate(rows: &mut [ContactRow], bodies: &mut [SolverBody], soft: Option<(f32, f32, f32)>, inv_h: f32) {
-        for r in rows {
-            let (mut a, mut b) = (bodies[r.a as usize], bodies[r.b as usize]);
-            let sep = r.sep + r.n.dot(b.dp - a.dp) + r.normal.rb.dot(b.dq) - r.normal.ra.dot(a.dq);
-            let (mut bias, mut ms, mut is) = (0.0, 1.0, 0.0);
-            if sep > 0.0 {
-                bias = sep * inv_h; // Not touching yet: allow closing the gap this substep, no more.
-            } else if let Some((rate, m, i)) = soft {
-                bias = (rate * (sep + SLOP).min(0.0)).max(-3.0);
-                (ms, is) = (m, i);
+    fn iterate(touches: &mut [Touch], bodies: &mut [SolverBody], soft: Option<(f32, f32, f32)>, inv_h: f32) {
+        for t in touches {
+            let (mut a, mut b) = (bodies[t.a as usize], bodies[t.b as usize]);
+            let (mut dv, slid) = (b.vel - a.vel, t.n.dot(b.dp - a.dp));
+            let mut total = 0.0;
+            for p in &mut t.points[..t.count] {
+                let r = &mut p.row;
+                let sep = p.sep + slid + r.rb.dot(b.dq) - r.ra.dot(a.dq);
+                let (mut bias, mut ms, mut is) = (0.0, 1.0, 0.0);
+                if sep > 0.0 {
+                    bias = sep * inv_h; // Not touching yet: allow closing the gap this substep, no more.
+                } else if let Some((rate, m, i)) = soft {
+                    bias = (rate * (sep + SLOP).min(0.0)).max(-3.0);
+                    (ms, is) = (m, i);
+                }
+                let vn = t.n.dot(dv) + r.rb.dot(b.ang) - r.ra.dot(a.ang);
+                let new = (r.impulse - r.mass * ms * (vn + bias) - is * r.impulse).max(0.0);
+                let d = new - r.impulse;
+                total += new;
+                if d != 0.0 {
+                    r.impulse = new;
+                    p.peak = p.peak.max(new);
+                    push(&mut a, &mut b, t.n, r, d);
+                    dv = b.vel - a.vel;
+                }
             }
-            let vn = r.n.dot(b.vel - a.vel) + r.normal.rb.dot(b.ang) - r.normal.ra.dot(a.ang);
-            let new = (r.normal.impulse - r.normal.mass * ms * (vn + bias) - is * r.normal.impulse).max(0.0);
-            let d = new - r.normal.impulse;
-            r.normal.impulse = new;
-            r.peak = r.peak.max(new);
-            push(&mut a, &mut b, r.n, &r.normal, d);
-            let limit = r.friction * new;
-            for k in 0..2 {
-                let (t, row) = (r.t[k], &mut r.tangent[k]);
-                let vt = t.dot(b.vel - a.vel) + row.rb.dot(b.ang) - row.ra.dot(a.ang);
-                let new = (row.impulse - row.mass * vt).clamp(-limit, limit);
-                let d = new - row.impulse;
-                row.impulse = new;
-                push(&mut a, &mut b, t, row, d);
+            let limit = t.friction * total;
+            if limit > 0.0 || t.tangent[0].impulse != 0.0 || t.tangent[1].impulse != 0.0 {
+                for k in 0..2 {
+                    let (axis, r) = (t.t[k], &mut t.tangent[k]);
+                    let vt = axis.dot(b.vel - a.vel) + r.rb.dot(b.ang) - r.ra.dot(a.ang);
+                    let new = (r.impulse - r.mass * vt).clamp(-limit, limit);
+                    let d = new - r.impulse;
+                    r.impulse = new;
+                    push(&mut a, &mut b, axis, r, d);
+                }
+                let most = limit * t.spread;
+                let new = (t.twist - t.twist_mass * t.n.dot(b.ang - a.ang)).clamp(-most, most);
+                let d = t.n * (new - t.twist);
+                t.twist = new;
+                a.ang -= a.inv_i * d;
+                b.ang += b.inv_i * d;
             }
-            (bodies[r.a as usize].vel, bodies[r.a as usize].ang) = (a.vel, a.ang);
-            (bodies[r.b as usize].vel, bodies[r.b as usize].ang) = (b.vel, b.ang);
+            store(bodies, t, &a, &b);
         }
     }
 
@@ -550,10 +627,10 @@ impl Physics {
             }
             i
         }
-        for r in &self.rows {
+        for t in &self.touches {
             let free = |id: u32| self.bodies[id as usize].kind == BodyKind::Dynamic;
-            if r.peak > 0.0 && free(r.a) && free(r.b) {
-                let (x, y) = (root(&mut self.islands, r.a), root(&mut self.islands, r.b));
+            if t.points[..t.count].iter().any(|p| p.peak > 0.0) && free(t.a) && free(t.b) {
+                let (x, y) = (root(&mut self.islands, t.a), root(&mut self.islands, t.b));
                 self.islands[x as usize] = y;
             }
         }
@@ -585,13 +662,6 @@ impl Physics {
     }
 }
 
-/// Recover the arm (up to its component along the normal, which matching tolerates) from three cross products.
-fn arm(r: &ContactRow) -> Vec3 {
-    // x = r·t0 etc: r×n·t1 = r·(n×t1) = -r·t0, r×n·t0 = r·(n×t0) = r·t1, r×t0·t1 = r·(t0×t1) = r·n.
-    let (t0, t1) = (r.t[0], r.t[1]);
-    t0 * -r.normal.ra.dot(t1) + t1 * r.normal.ra.dot(t0) + r.n * r.tangent[0].ra.dot(t1)
-}
-
 #[inline]
 fn push(a: &mut SolverBody, b: &mut SolverBody, axis: Vec3, r: &Row, impulse: f32) {
     a.vel -= axis * (impulse * a.inv_mass);
@@ -599,11 +669,10 @@ fn push(a: &mut SolverBody, b: &mut SolverBody, axis: Vec3, r: &Row, impulse: f3
     b.vel += axis * (impulse * b.inv_mass);
     b.ang += r.ib * impulse;
 }
-fn apply(bodies: &mut [SolverBody], ia: u32, ib: u32, axis: Vec3, r: &Row, impulse: f32) {
-    let (mut a, mut b) = (bodies[ia as usize], bodies[ib as usize]);
-    push(&mut a, &mut b, axis, r, impulse);
-    bodies[ia as usize] = a;
-    bodies[ib as usize] = b;
+#[inline]
+fn store(bodies: &mut [SolverBody], t: &Touch, a: &SolverBody, b: &SolverBody) {
+    (bodies[t.a as usize].vel, bodies[t.a as usize].ang) = (a.vel, a.ang);
+    (bodies[t.b as usize].vel, bodies[t.b as usize].ang) = (b.vel, b.ang);
 }
 
 fn overlap(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
@@ -654,6 +723,26 @@ mod tests {
             assert!(b.pos.distance(want) < 0.02, "box {i} moved to {:?}", b.pos);
             assert!(b.asleep, "box {i} still awake, v={:?}", b.vel);
         }
+    }
+    /// Same stack, every refresh rate a Quest offers: the number of substeps changes with it.
+    #[test]
+    fn tower_stands_at_every_refresh_rate() {
+        for hz in [72.0, 80.0, 90.0, 120.0] {
+            let mut p = floor();
+            let top = (0..8).map(|i| p.add(&Body::dynamic(Shape::cuboid(Vec3::splat(0.2))), vec3(0.0, 0.11 + 0.205 * i as f32, 0.0), Quat::rot_y(i as f32 * 0.1), None)).last().unwrap();
+            (0..(hz * 5.0) as usize).for_each(|_| p.step(1.0 / hz));
+            let b = p.body(top);
+            assert!(b.asleep && b.pos.distance(vec3(0.0, 1.5, 0.0)) < 0.03, "{hz} Hz: {:?}", b.pos);
+        }
+    }
+    #[test]
+    fn spinning_box_is_stopped_by_friction() {
+        let mut p = floor();
+        let mut top = Body::dynamic(Shape::cuboid(vec3(0.4, 0.1, 0.4)));
+        top.angular = vec3(0.0, 8.0, 0.0);
+        let id = p.add(&top, vec3(0.0, 0.05, 0.0), Quat::IDENTITY, None);
+        run(&mut p, 2.0);
+        assert!(p.body(id).asleep && p.body(id).pos.flat().len() < 0.02);
     }
     #[test]
     fn ball_balanced_on_a_stack_rests() {
@@ -743,5 +832,51 @@ mod tests {
             assert!(b.pos.y > 0.03 && b.pos.y < 2.0, "{:?} {:?}", b.shape, b.pos);
             assert!(b.vel.len() < 1.2, "{:?} {:?} v={:?} w={:?}", b.shape, b.pos, b.vel, b.ang);
         }
+    }
+
+    /// Where the time goes in a heap that never sleeps:
+    /// `cargo test -p anvil --profile web-fast heap_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn heap_cost() {
+        for n in [500usize, 1000, 2000, 4000] {
+            let mut p = heap(n);
+            run(&mut p, 1.5);
+            let mut t = [0.0f64; 5];
+            let steps = 60;
+            for _ in 0..steps {
+                let mut clock = std::time::Instant::now();
+                let mut lap = |i: usize| {
+                    t[i] += clock.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+                    clock = std::time::Instant::now();
+                };
+                let dt = 1.0 / 72.0;
+                p.stamp += 1;
+                p.bodies.iter_mut().filter(|b| b.kind != BodyKind::Static).for_each(|b| b.refresh(dt));
+                lap(0);
+                p.broadphase();
+                lap(1);
+                p.collide(dt);
+                lap(2);
+                p.solve(dt);
+                lap(3);
+                p.sleep(dt);
+                lap(4);
+            }
+            println!("{n}: total {:.2} ms | refresh {:.2} broad {:.2} narrow {:.2} solve {:.2} sleep {:.2} | {} pairs {} contacts", t.iter().sum::<f64>(), t[0], t[1], t[2], t[3], t[4], p.pairs.len(), p.contacts());
+        }
+    }
+    /// Boxes about five deep, kept awake.
+    fn heap(n: usize) -> Physics {
+        let mut p = floor();
+        let side = (n as f32 / 5.0).sqrt().ceil() as usize;
+        for i in 0..n {
+            let (layer, k) = (i / (side * side), i % (side * side));
+            let j = (i as f32 * 1.7).sin() * 0.03;
+            let at = vec3((k % side) as f32 * 0.23 + j, 0.12 + layer as f32 * 0.24, (k / side) as f32 * 0.23 + j);
+            let id = p.add(&Body::dynamic(Shape::cuboid(Vec3::splat(0.2))).mass(1.0), at, Quat::rot_y(j * 9.0), None);
+            p.body_mut(id).keep_awake = true;
+        }
+        p
     }
 }

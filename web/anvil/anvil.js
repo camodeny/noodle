@@ -13,7 +13,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
   const multiviewExt = gl.getExtension('OCULUS_multiview') ?? gl.getExtension('OVR_multiview2');
   const timer = gl.getExtension('EXT_disjoint_timer_query_webgl2');
 
-  const state = { session: null, perf: { frames: 0, engineMs: 0 }, swaps: 0, mode: 'flat', stats: null, gl };
+  const state = { session: null, perf: { frames: 0, engineMs: 0 }, swaps: 0, mode: 'flat', stats: null, gl, knobs: [0, 0, 0, 0], probe: null };
   const status = (m) => { if (ui.status) ui.status.textContent = m; };
   const report = (m) => { if (dev) fetch('/__forge/xr', { method: 'POST', body: String(m).slice(0, 500) }).catch(() => {}); };
 
@@ -58,7 +58,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
         for (const p of pending.splice(0)) self.asset(p, files.get(p));
         ex.anvil_frame(now);
       },
-      stats() { views(); const p = ex.anvil_stats() >> 2; return f32.slice(p, p + 8); },
+      stats() { views(); const p = ex.anvil_stats() >> 2; return f32.slice(p, p + 10); },
       asset(path, data) {
         const name = new TextEncoder().encode(path);
         const p = ex.anvil_alloc(name.length + data.length);
@@ -144,7 +144,11 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
         // Clearing colour too saves a tiled GPU from loading last frame's pixels.
         if (view === 0) gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       },
-      state(sky) { gl.depthFunc(sky ? gl.LEQUAL : gl.LESS); gl.depthMask(!sky); },
+      now: () => performance.now(),
+      state(pass) { // 0 solid things, 1 sky, 2 see-through
+        gl.depthFunc(pass === 1 ? gl.LEQUAL : gl.LESS); gl.depthMask(!pass);
+        if (pass === 2) { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); } else gl.disable(gl.BLEND);
+      },
     };
     return self;
   }
@@ -267,6 +271,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
   const meter = createMeter();
   let ready = false;
   function runFrame(now) {
+    game.block().set(state.knobs, 4);
     const t0 = performance.now();
     meter.gpuBegin();
     game.frame(now / 1000);
@@ -323,6 +328,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
     report(`asked for ${hz} Hz, running at ${session.frameRate ?? '?'} Hz`);
   }
   function holdRate(fps) {
+    if (state.probe) return; // a stress test overloads things on purpose
     slow = fps < hz * 0.95 ? slow + 1 : 0;
     // Two bad stretches in a row, so one hitch while loading doesn't count.
     if (slow >= 2 && rates.length && state.session) nextRate(state.session);
@@ -486,11 +492,12 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
         if (query) { gl.endQuery(timer.TIME_ELAPSED_EXT); waiting.push(query); query = null; }
         while (waiting.length && gl.getQueryParameter(waiting[0], gl.QUERY_RESULT_AVAILABLE)) {
           const q = waiting.shift();
-          if (!gl.getParameter(timer.GPU_DISJOINT_EXT)) gpu.push(gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6);
+          if (!gl.getParameter(timer.GPU_DISJOINT_EXT)) { const g = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6; gpu.push(g); state.probe?.gpu.push(g); }
           gl.deleteQuery(q);
         }
       },
       add(now, ms) {
+        if (state.probe) { const s = game.stats(), p = state.probe; p.cpu.push(ms); if (last) p.gap.push(now - last); p.physics.push(s[6]); p.particles.push(s[7]); p.render.push(s[8]); }
         if (last) gaps.push(now - last);
         last = now; cpu.push(ms);
         if (cpu.length < 240) return;
@@ -572,7 +579,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
   game = await loadGame(wasmUrl);
   game.init();
   requestAnimationFrame(flatLoop);
-  return { state, enterVR, swapCode, sim, wasm: {}, get game() { return game; } };
+  return { state, enterVR, report, swapCode, sim, wasm: {}, get game() { return game; } };
 }
 
 /// Meta's headset emulator, for trying VR in a desktop browser.

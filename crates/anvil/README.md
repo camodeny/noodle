@@ -43,7 +43,26 @@ Bevy is the optimised `--fast` build (no LTO). The stress level is 600 stacked b
 
 With all 600 stress bodies awake and in contact, a frame costs about 1.3 ms (native build, same machine).
 
+## Limits
+
+`anvil_bench` raises one thing at a time until frames no longer fit. In a headset: `./forge web anvil_bench --https`,
+open the address with `?bench` added, enter VR, and read the terminal. On a desktop: `tools/webtest/anvil-stress.mjs`.
+
+Milliseconds per frame on an M1 Pro in an emulated Quest 3 at 1680x1760 per eye. CPU is slowed 4x; GPU is the Mac's
+own, which is much faster than a Quest's, so read the GPU rows as shapes, not predictions.
+
+| | amount | CPU, 4x slower | GPU (Mac) |
+|---|---|---|---|
+| Awake, touching physics boxes | 250 / 500 / 1,000 | 4.3 / 9.1 / 35 | small |
+| Moving objects | 5,000 / 20,000 / 50,000 | 1.6 / 5.8 / 14.5 | 3.5 / 3.9 / 5.9 |
+| Different meshes in view | 500 / 1,000 / 2,000 | 1.3 / 2.6 / 4.9 | 8.7 / 8.1 / 11.3 |
+| Particles | 10,000 / 50,000 / 100,000 | 0.3 / 1.5 / 2.9 | 2.5 / 3.3 / 5.1 |
+| Triangles per eye | 1M / 4M / 16M | small | 5.9 / 8.3 / 21 |
+| Full-screen see-through layers | 20 / 80 / 160 | small | 6.9 / 12.6 / 47 |
+
+Physics is the first CPU limit. Sleeping bodies cost almost nothing, so what counts is how many are moving at once.
+
 ## Not here yet
 
-Textures, glTF models, transparency, particles, text, skinned animation, triangle-mesh colliders, joints, a native
+Textures, glTF models, see-through materials (particles only), text, skinned animation, triangle-mesh colliders, joints, a native
 Quest build, and anything that has only been seen on a real headset. Rune Rings still needs the Bevy engine.

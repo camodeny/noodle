@@ -29,7 +29,8 @@ mod sys {
         pub safe fn begin_shadow(id: u32, size: u32);
         pub safe fn end_shadow(id: u32);
         pub safe fn begin_main(view: i32);
-        pub safe fn state(sky: u32);
+        pub safe fn state(pass: u32);
+        pub safe fn now() -> f64;
     }
 }
 
@@ -59,7 +60,8 @@ mod sys {
     pub fn begin_shadow(id: u32, size: u32) {}
     pub fn end_shadow(id: u32) {}
     pub fn begin_main(view: i32) {}
-    pub fn state(sky: u32) {}
+    pub fn state(pass: u32) {}
+    pub fn now() -> f64 { 0.0 }
 }
 pub use sys::*;
 

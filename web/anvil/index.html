@@ -47,6 +47,12 @@
         maxHz: Number(params.get('hz')) || 120,
         xrScale: Number(params.get('scale')) || 1,
       });
+      if (params.has('bench')) {
+        // Starts when you enter VR; `?bench=now` starts straight away on the page.
+        const { runBench } = await import('./bench.js');
+        while (params.get('bench') !== 'now' && !window.forge.state.session) await new Promise((r) => setTimeout(r, 500));
+        await runBench(window.forge, { limit: 30, show: (m) => { $('status').textContent = m; } });
+      }
     } catch (e) {
       console.error(e);
       $('loading').textContent = String(e.message ?? e);

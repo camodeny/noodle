@@ -5,6 +5,7 @@ use crate::host;
 use crate::input::*;
 use crate::interact::*;
 use crate::math::*;
+use crate::particles::Particles;
 use crate::physics::*;
 use crate::render::*;
 use crate::{error, info, scene};
@@ -56,6 +57,9 @@ pub struct Engine {
     pub physics: Physics,
     pub render: Renderer,
     pub input: Input,
+    pub particles: Particles,
+    /// Four numbers the page can set (`forge.state.knobs`), for tools and tests.
+    pub knobs: [f32; 4],
     /// What happened this frame.
     pub events: Vec<Event>,
     pub time: f64,
@@ -77,6 +81,8 @@ impl Engine {
             physics: Physics::default(),
             render: Renderer::default(),
             input: Input::default(),
+            particles: Particles::default(),
+            knobs: [0.0; 4],
             events: Vec::new(),
             time: 0.0,
             dt: 1.0 / 72.0,
@@ -185,6 +191,7 @@ impl Engine {
         let pose = |i: usize| Transform::new(v(i), Quat { x: f[i + 3], y: f[i + 4], z: f[i + 5], w: f[i + 6] }.normalize());
         self.input.flat = f[1] != 0.0;
         self.input.fly = f[2];
+        self.knobs.copy_from_slice(&f[4..8]);
         self.input.head_local = pose(HEAD);
         for (i, h) in self.input.hands.iter_mut().enumerate() {
             let o = HANDS + i * 32;
@@ -208,8 +215,10 @@ impl Engine {
     fn step_physics(&mut self) {
         self.physics.impacts.clear();
         // Normally one step per displayed frame; more only if frames are long.
-        let steps = (self.dt * 60.0 - 0.05).ceil().clamp(1.0, 4.0);
-        let h = self.dt / steps;
+        // Never more than two: if physics is what made the frame long, extra steps would only make the next one longer.
+        // Past that point the world runs in slow motion instead of locking up.
+        let steps = (self.dt * 60.0 - 0.05).ceil().clamp(1.0, 2.0);
+        let h = (self.dt / steps).min(1.0 / 55.0);
         for i in 0..steps as u32 {
             self.drive_held(h * (steps - i as f32));
             self.physics.step(h);
@@ -228,7 +237,7 @@ impl Engine {
 // ---- the browser runtime's side ----------------------------------------------------------------------------------
 
 /// Layout of the per-frame block `web/anvil.js` fills in:
-/// `[0]` view count, `[1]` 1 on the desktop, `[2]` fly up/down, `[3]` 1 when the target is multiview,
+/// `[0]` view count, `[1]` 1 on the desktop, `[2]` fly up/down, `[3]` 1 when the target is multiview, `[4..8]` knobs,
 /// `[8..]` two views of 24 (position 3, rotation 4, projection 16), `[56..]` head pose 7,
 /// `[64..]` two hands of 32 (tracked, grip 7, aim 7, trigger, squeeze, stick x/y, stick click, A/X, B/Y, menu).
 pub const FRAME: usize = 128;
@@ -241,7 +250,7 @@ pub struct Runtime {
     engine: Engine,
     game: Box<dyn Game>,
     last: f64,
-    stats: [f32; 8],
+    stats: [f32; 10],
     blob: Vec<u8>,
 }
 
@@ -250,7 +259,7 @@ impl Runtime {
         std::panic::set_hook(Box::new(|p| host::log_str(1, &p.to_string())));
         let mut engine = Engine::new();
         let game = Box::new(G::new(&mut engine));
-        Runtime { frame: [0.0; FRAME], engine, game, last: 0.0, stats: [0.0; 8], blob: Vec::new() }
+        Runtime { frame: [0.0; FRAME], engine, game, last: 0.0, stats: [0.0; 10], blob: Vec::new() }
     }
 
     /// One frame at `now` seconds.
@@ -268,7 +277,11 @@ impl Runtime {
         e.events.clear();
         e.interact();
         self.game.update(e);
+        let t0 = host::now();
         e.step_physics();
+        let t1 = host::now();
+        e.particles.update(e.dt);
+        let t2 = host::now();
         e.draw_hands();
 
         let f = &self.frame;
@@ -284,7 +297,8 @@ impl Runtime {
             *v = View { pos: t.pos, rot: t.rot, proj };
         }
         let focus = e.input.head.pos;
-        e.render.render(&mut e.world, &views[..count], focus, f[3] != 0.0);
+        e.render.render(&mut e.world, &views[..count], focus, f[3] != 0.0, &e.particles.sprites);
+        let t3 = host::now();
         let s = e.render.stats;
         let (bodies, awake) = e.physics.count();
         self.stats = [
@@ -294,8 +308,10 @@ impl Runtime {
             s.shadow_redrawn as u32 as f32,
             bodies as f32,
             awake as f32,
-            0.0,
-            0.0,
+            (t1 - t0) as f32,
+            (t2 - t1) as f32,
+            (t3 - t2) as f32,
+            e.particles.len() as f32,
         ];
     }
     pub fn stats(&self) -> *const f32 {

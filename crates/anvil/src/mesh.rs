@@ -62,6 +62,15 @@ impl Mesh {
         }
         m
     }
+    /// Two triangles from -1 to 1, for particles.
+    pub fn quad() -> Mesh {
+        let mut m = Mesh::default();
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            m.vertex(vec3(x, y, 0.0), Vec3::Z);
+        }
+        m.indices.extend([0, 1, 2, 0, 2, 3]);
+        m
+    }
     /// Radius 1; `length` stretches the middle to make a capsule.
     pub fn capsule(radius: f32, length: f32, detail: u32) -> Mesh {
         let mut m = Mesh::default();
