@@ -497,3 +497,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "torture_player.rs"]
+mod torture_player;

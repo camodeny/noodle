@@ -28,3 +28,6 @@ pub mod prelude {
     pub use crate::shape::Shape;
     pub use crate::{error, info};
 }
+
+#[cfg(test)]
+mod torture;
