@@ -1,5 +1,4 @@
-// Forge sandbox level. Edit while running with `./forge run sandbox --dev`
-// and it hot-reloads.
+// The sandbox level. Save it while `./forge web anvil_sandbox` is running and it rebuilds in place.
 (
   clear_color: Some((0.52, 0.70, 0.92)),
   ambient: Some(300.0),

@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
-# Forge CLI. Usage: ./forge <command> [game] [flags]
+# Usage: ./forge <command> [game] [flags]
 #
-#   web <game> [--https] [--release] [--port N]   Build for the browser (WebXR) and serve it with live updates
-#   build-web <game> [--release]        Build for the browser into dist/<game>
-#   build-web <game> --fast [--pkg N]   Optimized build with function names, quick to rebuild, into
-#                                       dist/<game>/pkg/<N> (default fast): load with ?pkg=N, for timing and profiling
-#   run <game> [--dev]                  Run natively (OpenXR, or desktop simulator)
-#   release <game>                      Max-perf native build -> dist/native/<game>
-#   quest <game> [--install]            Build an APK for Quest standalone (needs Android NDK)
-#   new <name>                          Scaffold a new game from games/sandbox
-#   check                               Type-check native + wasm
+#   web <game> [--https] [--release] [--port N] [--host IP]   Build and serve with live updates (--release: without)
+#   build-web <game>                                          Build into dist/<game>, a folder any web host can serve
+#   new <name>                                                Start a new game in games/<name>
+#   check                                                     Type-check everything and run the engine's tests
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -18,149 +13,87 @@ cmd="${1:-help}"; shift || true
 die() { echo "forge: $*" >&2; exit 1; }
 need_game() { [[ -n "${1:-}" && -d "$ROOT/games/$1" ]] || die "unknown game '${1:-}'. Games: $(ls "$ROOT/games" | tr '\n' ' ')"; }
 
-# Shipping builds only. Optimize for speed, not size: -O3 took about 3% off engine time on an M1 Pro (5.19 -> 5.02 ms
-# per frame). -g keeps function names for the profiler. Install with `brew install binaryen`. Adds a minute or two.
+# About 3% faster. -g keeps function names for the profiler. Install with `brew install binaryen`.
 optimize_wasm() {
   if command -v wasm-opt >/dev/null; then
     echo "==> wasm-opt -O3"
-    wasm-opt -O3 -g --enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext \
-      --enable-mutable-globals --enable-reference-types --enable-multivalue "${@:2}" -o "$1" "$1"
+    wasm-opt -O3 -g --enable-simd --enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext \
+      --enable-mutable-globals --enable-reference-types --enable-multivalue -o "$1" "$1"
   else
     echo "==> wasm-opt not found, skipping (brew install binaryen): the build runs about 3% slower without it"
   fi
 }
 
-uses_anvil() { grep -q '^anvil' "$ROOT/games/$1/Cargo.toml"; }
-
-# Games on the from-scratch engine (crates/anvil) compile straight to one .wasm file: no bindgen step.
-build_anvil() {
+# Games compile straight to one .wasm file: no bindgen step.
+build_web() {
   local game="$1" out="$ROOT/dist/$1"
+  if command -v rustup >/dev/null; then
+    rustup target list --installed | grep -q wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
+  fi
   (cd "$ROOT" && RUSTFLAGS="-Ctarget-feature=+simd128,+bulk-memory" cargo build -p "$game" --lib \
     --target wasm32-unknown-unknown --profile web --target-dir target/anvil)
   rm -rf "$out"; mkdir -p "$out"
   cp "$ROOT/target/anvil/wasm32-unknown-unknown/web/$game.wasm" "$out/game.wasm"
-  optimize_wasm "$out/game.wasm" --enable-simd
+  optimize_wasm "$out/game.wasm"
   cp "$ROOT/web/anvil/"* "$out/"
   [[ -d "$ROOT/games/$game/assets" ]] && cp -R "$ROOT/games/$game/assets" "$out/assets"
   sed -i.bak "s#<title>Anvil</title>#<title>$game · Anvil</title>#" "$out/index.html" && rm "$out/index.html.bak"
   echo "==> built $out ($(($(wc -c < "$out/game.wasm") / 1024)) KB wasm, $(($(gzip -c "$out/game.wasm" | wc -c) / 1024)) KB gzipped)"
 }
 
-build_web() {
-  if uses_anvil "$1"; then build_anvil "$1"; return; fi
-  local game="$1"; shift
-  local profile="dev" dir="debug" pkg="" prev=""
-  for a in "$@"; do
-    [[ "$a" == "--release" ]] && profile="web" && dir="web"
-    [[ "$a" == "--fast" ]] && profile="web-fast" && dir="web-fast" && pkg="${pkg:-fast}"
-    [[ "$prev" == "--pkg" ]] && pkg="$a"
-    prev="$a"
-  done
-  rustup target list --installed | grep -q wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
-  command -v wasm-bindgen >/dev/null || die "install wasm-bindgen: cargo install wasm-bindgen-cli --version 0.2.130"
-  echo "==> cargo build ($profile) for wasm32"
-  # v0 symbol mangling keeps generic arguments in the wasm function names, so profiles name each Bevy system.
-  [[ "$profile" == "web-fast" ]] && export RUSTFLAGS="${RUSTFLAGS:-} -Csymbol-mangling-version=v0"
-  (cd "$ROOT" && cargo build -p "$game" --target wasm32-unknown-unknown --profile "$profile" --config "profile.dev.debug=false")
-  local out="$ROOT/dist/$game"
-  if [[ -n "$pkg" && -f "$out/index.html" ]]; then
-    # Side-by-side build next to the existing one: only replace pkg/<name>.
-    rm -rf "$out/pkg/$pkg"
-    wasm-bindgen --target web --no-typescript --out-dir "$out/pkg/$pkg" --out-name game "$ROOT/target/wasm32-unknown-unknown/$dir/$game.wasm"
-    [[ "$profile" == "web" ]] && optimize_wasm "$out/pkg/$pkg/game_bg.wasm"
-    # Assets are shared by every side-by-side build: refresh them so new shaders and textures are served.
-    [[ -d "$ROOT/games/$game/assets" ]] && rsync -a --delete "$ROOT/games/$game/assets/" "$out/assets/"
-    echo "==> built $out/pkg/$pkg ($(du -sh "$out/pkg/$pkg/game_bg.wasm" | cut -f1) wasm): load with ?pkg=$pkg"
-    return
-  fi
-  rm -rf "$out"; mkdir -p "$out/pkg"
-  echo "==> wasm-bindgen"
-  wasm-bindgen --target web --no-typescript --out-dir "$out/pkg" --out-name game \
-    "$ROOT/target/wasm32-unknown-unknown/$dir/$game.wasm"
-  [[ "$profile" == "web" ]] && optimize_wasm "$out/pkg/game_bg.wasm"
-  cp "$ROOT/web/"*.html "$ROOT/web/"*.js "$out/"
-  [[ -d "$ROOT/games/$game/assets" ]] && cp -R "$ROOT/games/$game/assets" "$out/assets"
-  sed -i.bak "s#<title>Forge</title>#<title>$game · Forge</title>#" "$out/index.html" && rm "$out/index.html.bak"
-  echo "==> built $out ($(du -sh "$out/pkg/game_bg.wasm" | cut -f1) wasm)"
-}
-
 case "$cmd" in
   web)
     need_game "${1:-}"; game="$1"; shift
-    port=8080; args=(); tls=false
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --port) port="$2"; shift 2;;
-        --https) tls=true; args+=("$1"); shift;;
-        --host) args+=("$1" "$2"); shift 2;;
-        *) args+=("$1"); shift;;
-      esac
-    done
-    if $tls; then
-      command -v node >/dev/null || die "--https requires Node.js"
-      command -v openssl >/dev/null || die "--https requires OpenSSL"
-    fi
-    build_web "$game" "${args[@]+"${args[@]}"}"
-    if $tls; then
-      exec node "$ROOT/tools/devserver.mjs" "$game" --port "$port" "${args[@]}"
-    fi
-    if [[ " ${args[*]-} " == *" --release "* ]] || ! command -v node >/dev/null; then
-      echo "==> serving http://localhost:$port  (static; add ?emulate to test VR without a headset)"
-      cd "$ROOT/dist/$game" && exec python3 -m http.server "$port"
-    fi
-    # Dev: live updates. Edit assets or Rust and the page updates in place, even inside VR.
-    exec node "$ROOT/tools/devserver.mjs" "$game" --port "$port"
+    command -v node >/dev/null || die "the dev server needs Node.js"
+    [[ " $* " != *" --https "* ]] || command -v openssl >/dev/null || die "--https requires OpenSSL"
+    build_web "$game"
+    exec node "$ROOT/tools/devserver.mjs" "$game" "$@"
     ;;
   build-web)
-    need_game "${1:-}"; game="$1"; shift; build_web "$game" "$@" ;;
-  run)
-    need_game "${1:-}"; game="$1"; shift
-    features=()
-    for a in "$@"; do [[ "$a" == "--dev" ]] && features=(--features dev); done
-    cd "$ROOT" && exec cargo run -p "$game" "${features[@]+"${features[@]}"}"
-    ;;
-  release)
-    need_game "${1:-}"; game="$1"
-    cd "$ROOT" && cargo build -p "$game" --release
-    mkdir -p "$ROOT/dist/native/$game"
-    cp "$ROOT/target/release/$game" "$ROOT/dist/native/$game/"
-    [[ -d "$ROOT/games/$game/assets" ]] && rm -rf "$ROOT/dist/native/$game/assets" && cp -R "$ROOT/games/$game/assets" "$ROOT/dist/native/$game/assets"
-    echo "==> dist/native/$game (run it from that folder)"
-    ;;
-  quest)
-    need_game "${1:-}"; game="$1"; shift
-    exec "$ROOT/tools/quest.sh" "$game" "$@"
-    ;;
+    need_game "${1:-}"; build_web "$1" ;;
   new)
     name="${1:-}"; [[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || die "game name must be snake_case"
     [[ -e "$ROOT/games/$name" ]] && die "games/$name exists"
     mkdir -p "$ROOT/games/$name/src" "$ROOT/games/$name/assets"
-    sed "s/^name = \"sandbox\"/name = \"$name\"/" "$ROOT/games/sandbox/Cargo.toml" > "$ROOT/games/$name/Cargo.toml"
-    cat > "$ROOT/games/$name/src/main.rs" <<RS
-use forge::prelude::*;
+    sed "s/^name = .*/name = \"$name\"/" "$ROOT/games/anvil_sandbox/Cargo.toml" > "$ROOT/games/$name/Cargo.toml"
+    cat > "$ROOT/games/$name/src/lib.rs" <<RS
+use anvil::prelude::*;
 
-fn main() -> AppExit {
-    let mut app = forge::app(ForgeSettings::new("$name"));
-    app.add_systems(Startup, |mut commands: Commands, assets: Res<AssetServer>| {
-        commands.spawn(ForgeSceneRoot(assets.load("main.scene.ron")));
-    });
-    forge::run(app)
+anvil::game!(MyGame);
+
+struct MyGame;
+
+impl Game for MyGame {
+    fn new(engine: &mut Engine) -> Self {
+        engine.load_scene("main.scene.ron");
+        MyGame
+    }
+
+    /// Runs every frame, just before physics.
+    fn update(&mut self, engine: &mut Engine) {
+        for event in engine.events.clone() {
+            if let Event::Grabbed { side, .. } = event {
+                engine.haptic(side, 0.5, 0.05);
+            }
+        }
+    }
 }
 RS
     cat > "$ROOT/games/$name/assets/main.scene.ron" <<RON
 (
-  clear_color: Some((0.5, 0.7, 0.9)),
+  clear_color: (0.5, 0.7, 0.9),
+  spawn: (0, 0, 1),
   entities: [
-    (name: Some("sun"), light: Some(Sun(illuminance: 9000.0, shadows: true)), rot: (-50.0, 30.0, 0.0)),
-    (name: Some("floor"), shape: Some(Box((20.0, 0.2, 20.0))), pos: (0.0, -0.1, 0.0), color: Some((0.35, 0.4, 0.38)), body: Static),
-    (name: Some("cube"), shape: Some(Box((0.2, 0.2, 0.2))), pos: (0.0, 1.0, -1.0), color: Some((0.9, 0.4, 0.2)), body: Dynamic, grabbable: true),
+    (name: "sun", light: Sun(illuminance: 9000, shadows: true), rot: (-50, 30, 0)),
+    (name: "floor", shape: Box((20, 0.2, 20)), pos: (0, -0.1, 0), color: (0.35, 0.4, 0.38), body: Static),
+    (name: "cube", shape: Box((0.2, 0.2, 0.2)), pos: (0, 1, -0.5), color: (0.9, 0.4, 0.2), body: Dynamic, grabbable: true),
   ],
 )
 RON
-    echo "==> created games/$name. Try: ./forge run $name   or   ./forge web $name"
+    echo "==> created games/$name. Try: ./forge web $name"
     ;;
   check)
-    cd "$ROOT" && cargo check --workspace && cargo check --workspace --target wasm32-unknown-unknown ;;
+    cd "$ROOT" && RUSTFLAGS="-Ctarget-feature=+simd128,+bulk-memory" cargo check --workspace --target wasm32-unknown-unknown --target-dir target/anvil && cargo test -p anvil ;;
   *)
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

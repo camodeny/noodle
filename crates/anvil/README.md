@@ -36,7 +36,7 @@ node anvil-billiards.mjs         # thousands of random shots under the momentum 
 ## Measured (M1 Pro, headless Chrome, emulated Quest, 3360x1760)
 
 Engine CPU time per frame. "4x slower CPU" is Chrome's throttling, a rough stand-in for a headset, not a headset.
-Bevy is the optimised `--fast` build (no LTO). The stress level is 600 stacked bodies at rest and 400 pillars.
+Forge was this repo's first engine, since removed (its last version is commit 620d1b8). Bevy is the optimised `--fast` build (no LTO). The stress level is 600 stacked bodies at rest and 400 pillars.
 
 | | Forge on Bevy | Anvil |
 |---|---|---|
@@ -70,4 +70,4 @@ Physics is the first CPU limit. Sleeping bodies cost almost nothing, so what cou
 ## Not here yet
 
 Textures, glTF models, see-through materials (particles only), text, skinned animation, triangle-mesh colliders, joints, a native
-Quest build, and anything that has only been seen on a real headset. Rune Rings still needs the Bevy engine.
+Quest build, and anything that has only been seen on a real headset.

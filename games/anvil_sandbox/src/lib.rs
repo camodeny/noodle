@@ -1,4 +1,4 @@
-//! The Forge sandbox, on the from-scratch engine: grab, throw, teleport, and a blaster that shoots balls.
+//! The sandbox: grab, throw, teleport, and a blaster that shoots balls.
 
 use anvil::prelude::*;
 
