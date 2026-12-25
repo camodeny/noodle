@@ -198,6 +198,7 @@ fn variant(look: &Look, pass: Pass) -> String {
     if !shadow {
         on("SHADOWED", look.shaded && look.shading != Shading::Unlit);
         on("FOG", look.fog);
+        on("LIT", look.shading != Shading::Unlit);
         on("PREMULTIPLIED", look.blend == Blend::Premultiplied);
         out += &format!("#define SHADING {}\n", look.shading as u32);
     }

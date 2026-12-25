@@ -7,6 +7,9 @@ VARYING highp vec2 vUv;
 VARYING mediump vec3 vNormal;
 VARYING mediump vec4 vColor;
 flat VARYING mediump vec3 vGlow;
+#ifdef LIT
+VARYING mediump vec3 vLamp;
+#endif
 #ifdef SHADOWED
 VARYING highp vec4 vShadow;
 #endif
@@ -23,6 +26,9 @@ void main() {
   vUv = (iUv.xy + aUv * iUv.zw) * look[3].xy + look[3].zw;
   vColor = aColor * aCopyTint * iTint * look[0];
   vGlow = iGlow.rgb + look[1].rgb;
+#ifdef LIT
+  vLamp = lamplight(w, vNormal, SHADING == 2 ? 1.0 : 0.0);
+#endif
 #ifdef SHADOWED
   vShadow = shadowCoord(w, vNormal);
 #endif
@@ -55,9 +61,9 @@ void main() {
   float lit = 1.0;
 #endif
 #if SHADING == 2
-  c.rgb = paintToon(c.rgb, vGlow, n, vToEye, lit, look[2].x);
+  c.rgb = paintToon(c.rgb, vGlow + c.rgb * vLamp, n, vToEye, lit, look[2].x);
 #elif SHADING == 1
-  c.rgb = paintLambert(c.rgb, n, lit) + vGlow;
+  c.rgb = paintLambert(c.rgb, n, lit) + c.rgb * vLamp + vGlow;
 #else
   c.rgb += vGlow;
 #endif

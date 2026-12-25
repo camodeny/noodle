@@ -71,6 +71,14 @@ vec4 project(vec3 world) {
   return viewProj[VIEW] * vec4(world, 1.0);
 #endif
 }
+/// The light of `PaintSky::lamp` here. Pass it on, multiply it by the surface's colour, and add that as a glow. `steps`: 1 for the
+/// toon look, whose far side gets some too.
+vec3 lamplight(vec3 world, vec3 normal, float steps) {
+  vec3 to = lampAt.xyz - world;
+  float d = length(to), near = max(1.0 - d * lampAt.w, 0.0), facing = dot(normal, to) / max(d, 0.001);
+  float ramp = mix(105.0 / 255.0, 1.0, clamp(facing * 2.0 + 0.5, 0.0, 1.0));
+  return lampColor.rgb * (near * near * mix(max(facing, 0.0), ramp, steps));
+}
 /// Pass this to the fragment stage for `sunlight`.
 vec4 shadowCoord(vec3 world, vec3 normal) { return sunProj * vec4(world + normal * shadowScale.y, 1.0); }
 /// A corner (-1 to 1 each way) of a square that faces the eye.

@@ -206,7 +206,7 @@ struct FrameUniforms {
     light_color: [[f32; 4]; 4],
     shadow_scale: [f32; 4],
     clock: [f32; 4],
-    paint: [[f32; 4]; 9],
+    paint: [[f32; 4]; 11],
 }
 
 /// One piece of a drawn line: 36 bytes.
@@ -615,6 +615,8 @@ impl Renderer {
             v4(ps.haze, ps.haze_strength),
             [ps.haze_start, ps.fog_near, ps.fog_far, 0.0],
             v4(ps.fog, ps.fog_strength),
+            v4(ps.lamp.at, 1.0 / ps.lamp.range),
+            v4(ps.lamp.color, 0.0),
         ];
 
         // ---- gather

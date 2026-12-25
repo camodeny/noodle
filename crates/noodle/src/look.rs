@@ -396,6 +396,23 @@ pub struct PaintSky {
     pub fog_strength: f32,
     /// Multiplies all swaying. 0 is a still day.
     pub wind: f32,
+    /// One light among the lit looks, for flashes.
+    pub lamp: Lamp,
+}
+
+/// A light for a moment: a spell, a spark, a muzzle flash. It shines on the lit looks, worked out at the corners of a mesh, and
+/// casts no shadows. Black, as it starts out, is off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lamp {
+    pub at: Vec3,
+    /// A screen colour, times how strong it is.
+    pub color: Vec3,
+    pub range: f32,
+}
+impl Default for Lamp {
+    fn default() -> Self {
+        Lamp { at: Vec3::ZERO, color: Vec3::ZERO, range: 10.0 }
+    }
 }
 impl Default for PaintSky {
     /// A warm, slightly hazy afternoon.
@@ -417,6 +434,7 @@ impl Default for PaintSky {
             fog_far: 71.0,
             fog_strength: 1.0,
             wind: 1.0,
+            lamp: Lamp::default(),
         }
     }
 }

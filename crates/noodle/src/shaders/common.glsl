@@ -21,4 +21,6 @@ layout(std140) uniform Frame {
   mediump vec4 paintHaze;   // w = strength
   highp vec4 paintReach;    // haze start, fog start, fog end
   mediump vec4 paintFog;
+  highp vec4 lampAt;        // PaintSky::lamp; w = 1 / range
+  mediump vec4 lampColor;
 };

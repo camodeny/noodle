@@ -97,7 +97,7 @@ Make one look for each kind of surface, not for each object. Things with the sam
 `Add`, `Premultiplied`, `Cutout(alpha)`), `.cutout(alpha)` for cards of leaves, `.double_sided()`, `.swaying(..)`, `.no_fog()`,
 `.unshaded()` (shade doesn't fall on it), `.on_top()`. Change one later with `render.look_mut(id)`.
 
-**Daylight.** `render.paint_sky` is the light, shade, haze, fog and wind of all of them; `render.env.sun_dir` is where the sun is.
+**Daylight.** `render.paint_sky` is the light, shade, haze, fog and wind of all of them, and `paint_sky.lamp` one light for flashes; `render.env.sun_dir` is where the sun is.
 `render.shadows` sets the shadow map's size and how much ground it covers. `render.dome` puts a painted sky behind everything:
 
 ```rust
@@ -151,7 +151,7 @@ where the file puts it. Pictures inside the file, skins and animation are not re
 
 **Your own shaders.** One GLSL file with both stages, from the game's assets; saving it updates the look in place, and one that
 doesn't compile leaves the last good one in use. `shaders/look.glsl` has what it can call: `place`, `project`, `now`, `wind`,
-`eyePos`, `facing`, `swayed`, `rotX`.., `eulerXYZ`, `fogged`, `sunlight`, `paintToon`, `paintLambert`, `softDot` and more. Don't
+`eyePos`, `facing`, `swayed`, `rotX`.., `eulerXYZ`, `fogged`, `sunlight`, `lamplight`, `paintToon`, `paintLambert`, `softDot` and more. Don't
 declare functions or globals with those names, or with the names in `shaders/common.glsl`.
 
 ```rust
@@ -276,7 +276,7 @@ at `engine()` and `game()`. Everything runs but the drawing; files and pictures 
 
 ## Not here yet
 
-Textures and see-through `Material`s (painted looks have both), point lights on painted looks, skinned animation, pictures inside
+Textures and see-through `Material`s (painted looks have both), more than one lamp on painted looks, skinned animation, pictures inside
 model files, compressed textures, triangle-mesh colliders (only grids of
 heights), hinges and other joints that move (only welds), walls that stop the player, a native Quest build, and anything that
 has only been seen on a real headset.
