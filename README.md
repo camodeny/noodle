@@ -4,6 +4,27 @@
 
 A VR-first game engine. **Prototype in the browser, ship native.**
 
+## Anvil: the from-scratch engine
+
+![Billiards in Anvil, with a scoreboard that checks the physics](assets/anvil-billiards.png)
+
+[`crates/anvil`](crates/anvil/README.md) is a VR engine with no dependencies, built for the Quest browser: its own
+renderer, physics, entities and live updates. It runs the sandbox at a small fraction of the Bevy engine's CPU cost and
+rebuilds in seconds. New browser games should start here. It hasn't been tested on a real headset yet.
+
+```sh
+./forge web anvil_sandbox          # grab, throw, teleport, shoot
+./forge web anvil_billiards        # pool; the scoreboard goes red if the physics makes or loses momentum
+./forge web anvil_bench            # stress tests: add ?bench to the address
+```
+
+Add `--https` to play on a headset over Wi-Fi, or `?emulate` to the address for a pretend Quest 3.
+
+The rest of this page is about Forge, the Bevy-based engine. It has more features (textures, glTF models, native builds)
+and runs [Rune Rings](games/runerings/README.md). Anvil will replace it once it can do the same.
+
+## Forge: the Bevy-based engine
+
 One Rust codebase runs as:
 
 | Target | Command | XR backend | When to use |
@@ -120,12 +141,6 @@ games/sandbox/      demo game
 tools/quest.sh      Quest APK build
 forge               CLI
 ```
-
-## Anvil: the from-scratch engine
-
-[`crates/anvil`](crates/anvil/README.md) is a second engine with no dependencies, built for the Quest browser. It runs
-the sandbox (`./forge web anvil_sandbox`) at a small fraction of the CPU cost and rebuilds in seconds. It will replace
-the Bevy-based one once it can run Rune Rings.
 
 ## Performance notes
 
