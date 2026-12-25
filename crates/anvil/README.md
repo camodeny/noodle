@@ -6,10 +6,13 @@ math, entities, physics, rendering, scenes, input and interactions are all in th
 ```sh
 ./forge web anvil_sandbox        # play it, with live updates (add ?emulate to the URL for a pretend Quest 3)
 ./forge web anvil_billiards      # a pool table whose scoreboard goes red if the physics makes or loses momentum
+./forge web anvil_gallery        # one of everything the renderer can do
 cargo test -p anvil              # engine logic, a scripted grab and throw, and odd experiments (`torture*.rs`)
 cd tools/webtest && npm i && node anvil-live.mjs   # edits code, a shader and a level during a VR session
 node anvil-chaos.mjs             # late updates, broken levels, crashes, flailing hands (after ./forge build-web anvil_sandbox)
 node anvil-billiards.mjs         # thousands of random shots under the momentum meter (after ./forge build-web anvil_billiards)
+node anvil-paint.mjs <url of anvil_gallery> /tmp/look   # the painted looks next to three.js r128's, and their difference
+node anvil-live-paint.mjs        # edits pictures, looks and models while the gallery runs
 ```
 
 ## How a frame works
@@ -25,9 +28,12 @@ node anvil-billiards.mjs         # thousands of random shots under the momentum 
 
 - **Multiview.** With WebXR Layers, both eyes are drawn at once straight into the compositor's texture with 4x MSAA
   resolved on-tile and foveation on. Browsers without it get one pass per eye.
-- **Few draws.** All copies of a mesh are one instanced draw whatever their materials; static scenery is merged.
+- **Few draws.** All copies of a mesh are one instanced draw whatever their materials; static scenery is merged. Painted
+  things that stand still cost two WebGL calls each, because the GPU is only told what changed.
 - **No post-processing.** Lighting, tone mapping and gamma are one shader, so the image never leaves tile memory.
-- **Work only when needed.** The shadow map redraws only when a caster moves; resting bodies sleep.
+- **Work only when needed.** The shadow map redraws only when a caster moves (30 times a second if one sways); resting
+  bodies sleep.
+- **No hitches.** Shaders compile in the background, the headset's versions too, before you put it on.
 - **Highest refresh rate it can hold.** Starts at the headset's maximum (up to 120 Hz) and steps down if frames drop.
   `?hz=90` sets a lower ceiling, which saves battery.
 - **Physics four pairs at a time.** Contacts are solved in SIMD blocks of four pairs that share no moving body, and
@@ -62,11 +68,139 @@ own, which is much faster than a Quest's, so read the GPU rows as shapes, not pr
 | Awake, touching physics boxes | 500 / 1,000 / 2,000 | 3.6 / 6.6 / 19 | small |
 | Moving objects | 5,000 / 20,000 / 50,000 | 1.6 / 5.8 / 14.5 | 3.5 / 3.9 / 5.9 |
 | Different meshes in view | 500 / 1,000 / 2,000 | 1.3 / 2.6 / 4.9 | 8.7 / 8.1 / 11.3 |
+| The same, painted and still | 500 / 1,000 / 2,000 | 0.9 / 1.7 / 3.1 | 2.6 / 3.0 / 2.5 |
 | Particles | 10,000 / 50,000 / 100,000 | 0.3 / 1.5 / 2.9 | 2.5 / 3.3 / 5.1 |
 | Triangles per eye | 1M / 4M / 16M | small | 5.9 / 8.3 / 21 |
 | Full-screen see-through layers | 20 / 80 / 160 | small | 6.9 / 12.6 / 47 |
 
 Physics is the first CPU limit. Sleeping bodies cost almost nothing, so what counts is how many are moving at once.
+
+## Two ways to draw
+
+A `Model` is lit like the real thing: `Material` with metal and roughness, point lights, tone mapping. A `Painted` thing is
+artwork: it wears a `Look`, whose colours are screen colours, lit and blended as they are, the way three.js r128 did without
+colour management (`anvil-paint.mjs` finds 99% of pixels within 2 of 255 steps). Both share the picture, its depth and its
+shadows, so a game can mix them. `games/anvil_gallery` has a working example of everything below.
+
+```rust
+let render = &mut engine.render;
+let grass = render.load_texture("textures/grass.png", Wrap::Clamp);           // PNG or JPG, with mipmaps
+let look = render.add_look(Look::unlit().texture(grass).cutout(0.38).swaying(Sway::MEADOW));
+let mesh = render.add_painted(&Mesh::plane(0.6, 0.4));                        // any size; replace_painted, remove_painted
+engine.world.spawn((Transform::xyz(0.0, 0.2, -2.0), Painted::new(mesh, look).tint(hex(0xffdc67))));
+```
+
+Make one look for each kind of surface, not for each object. Things with the same mesh and look are one draw, whatever their
+`tint`, `glow` (light one up), `uv` (which part of the picture) and `extra` (yours, for your own shader).
+
+**Looks.** `Look::toon(rim)`, `lambert()`, `unlit()`; then `.color(..)`, `.glow(..)`, `.texture(..)`, `.blend(Blend::Alpha)` (or
+`Add`, `Premultiplied`, `Cutout(alpha)`), `.cutout(alpha)` for cards of leaves, `.double_sided()`, `.swaying(..)`, `.no_fog()`,
+`.unshaded()` (shade doesn't fall on it), `.on_top()`. Change one later with `render.look_mut(id)`.
+
+**Daylight.** `render.paint_sky` is the light, shade, haze, fog and wind of all of them; `render.env.sun_dir` is where the sun is.
+`render.shadows` sets the shadow map's size and how much ground it covers. `render.dome` puts a painted sky behind everything:
+
+```rust
+let sky = SkyDome { turn_offset: 0.4, ..SkyDome::new(render.load_texture("textures/sky.jpg", Wrap::Clamp)) };
+let dome = render.add_look(sky.look());
+render.dome = Some(dome);
+render.look_mut(dome).uniforms = SkyDome { event: 0.5, ..sky }.uniforms().to_vec();       // changed later
+```
+
+**Shadows.** Solid looks cast them. `.casts(Casts::Yes)` makes a cut-out cast one too, in the shape of its picture and swaying
+with it. `Casts::Only` is a stand-in that only the sun sees, `Casts::No` casts none. Looks with your own shader cast none
+unless you say `Yes`; add `.moving()` to the look if the shader moves them.
+
+**Order.** Solid, then cut-out, then the sky, then see-through things from far to near, then lines and particles. `.order(n)`
+overrides distance: higher is later. Use it for signs, and for big see-through meshes, whose distance means little.
+
+**Showing and hiding.** `Painted::shown` for one thing; for many, a group, which can also depend on distance:
+
+```rust
+let village = render.add_group(Group { shown: true, near: Some((centre, 40.0)) });
+engine.world.spawn((at, Painted::new(mesh, look).group(village)));
+render.group_mut(village).shown = false;
+```
+
+**Merged scenery.** Pieces that never move belong in one mesh per patch of ground:
+
+```rust
+let mut meadow = Scenery::new(24.0);                                   // 24 m patches; 0 for one mesh
+meadow.add(&stone, &at, hex(0xa4927c));
+meadow.plant(&card, &at, tint, Flex::Height(1.0), 0.0);                // sways, if the look does
+meadow.spawn(engine, Painted::new(MeshId::NONE, look));
+```
+
+`Mesh::merge` does the same by hand. Vertex colours are screen colours (`pack_shade`), (0, 0) in `uv` is the picture's top left,
+and `Mesh::data` holds three more numbers-by-four for each vertex. `engine.render.add_mesh` is for `Model`s: adding one uploads
+all of them again, so do that at the start.
+
+**Models.** `.glb` files, read whole:
+
+```rust
+engine.assets.load("models/village.glb");                              // in `new`
+// In `update`, once `engine.assets.get(path)` has it. `engine.assets.arrived` lists it again when the file is saved.
+let village = Models::read(engine.assets.get("models/village.glb").unwrap(), Colors::Linear)?;
+meadow.add(village.get("House").unwrap(), &at, Vec3::ONE);
+```
+
+`Colors::Screen` is for files whose vertex colours were written without converting to linear light. `scene()` is everything
+where the file puts it. Pictures inside the file, skins and animation are not read.
+
+`engine.loaded()` says whether every file, level and texture asked for is here. The page's loading screen waits for them too.
+
+**Your own shaders.** One GLSL file with both stages, from the game's assets; saving it updates the look in place, and one that
+doesn't compile leaves the last good one in use. `shaders/look.glsl` has what it can call: `place`, `project`, `now`, `wind`,
+`eyePos`, `facing`, `swayed`, `rotX`.., `eulerXYZ`, `fogged`, `sunlight`, `paintToon`, `paintLambert`, `softDot` and more. Don't
+declare functions or globals with those names, or with the names in `shaders/common.glsl`.
+
+```rust
+let look = render.add_look(Look::custom(&["shaders/path.glsl", "shaders/fish.glsl"]).define("GOLD")
+    .texture(scales).uniforms(&[[0.0; 4]; 132]));                      // uTex0; look[0..132]
+render.set_uniform(look, 4 + i, [x, y, z, render.clock()]);            // sent once a frame, only if it changed
+```
+
+```glsl
+VARYING vec2 vUv;                        // out of one stage, into the other
+#ifdef VERTEX
+void main() {                            // aPos aNormal aColor aUv aData0..2, and iTint iGlow iUv from Painted
+  vUv = aUv;
+  gl_Position = project(place(aPos) + vec3(0.0, sin(now()) * look[0].x, 0.0));
+}
+#else
+void main() { color = vec4(fogged(texture(uTex0, vUv).rgb), 1.0); }
+#endif
+```
+
+It is compiled for one eye, for both at once and for the shadow map, so take the eye from `eyePos()` and its friends and use
+`project`, never a matrix of your own. `load_texture_array` makes several pictures of one size into a `sampler2DArray`, and
+`add_texture` makes one from pixels.
+
+**Swarms.** Many copies of a small mesh that the shader moves, in one draw and with nothing for the CPU to do:
+
+```rust
+let fish = Mesh { bounds: Some((lowest, highest)), ..fish };           // everywhere they can get to, or Mesh::EVERYWHERE
+let school = render.add_swarm(&fish, &[SwarmCopy::new([x, y, z, radius], [speed, size, 0.0, 0.0]).tint(c), ..]);
+engine.world.spawn((Transform::default(), Painted::new(school, look)));   // aData0 and aData1; aData2 = number, random; aCopyTint
+```
+
+`render.add_glows(&[Glow { .. }], &GlowLook::default())` and `render.add_motes(&[Mote { .. }])` are ready-made ones.
+
+**Words.** `Canvas` draws text and shapes with the browser's 2D canvas into a texture, once or when something changes; `Labels`
+puts many short words on one texture; `render.text(&at, "42", height, color)` writes a line for one frame.
+
+```rust
+let mut c = Canvas::new(1024, 232);
+c.fill("rgba(23, 41, 33, 0.88)").round_rect(8.0, 8.0, 1008.0, 216.0, 40.0);
+c.font("600 62px Georgia").fill("#fff").text("Well done", 512.0, 80.0, Align::Center);
+c.font("40px system-ui").paragraph(&long_text, 40.0, 120.0, 944.0, 48.0, Align::Left);
+let panel = render.add_canvas(&c);                                     // set_canvas(panel, &c) to draw it again
+let look = render.add_look(Look::sheet(panel));
+```
+
+**For one frame.** `render.paint(painted, &transform)`, `render.stroke(&points, width, rgba)`, `render.stroke_circle(..)`.
+**Sparks.** `engine.particles.burst(n, &Burst { .. })` for soft ones, `engine.particles.spark(&Spark::new(at, velocity, seconds, size,
+color))` for a hard-edged glow of your choosing.
 
 ## Physics
 
@@ -137,6 +271,7 @@ menu. Set `engine.input.take_mouse` to steer something else with the mouse: the 
 
 ## Not here yet
 
-Textures, glTF models, see-through materials (particles only), text, skinned animation, triangle-mesh colliders (only grids of
+Textures and see-through `Material`s (painted looks have both), point lights on painted looks, skinned animation, pictures inside
+model files, compressed textures, triangle-mesh colliders (only grids of
 heights), hinges and other joints that move (only welds), walls that stop the player, a native Quest build, and anything that
 has only been seen on a real headset.

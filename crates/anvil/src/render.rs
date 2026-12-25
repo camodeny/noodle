@@ -319,6 +319,7 @@ pub struct Renderer {
     mono: Option<Programs>,
     strokes: Vec<Stroke>,
     pub(crate) painter: Painter,
+    pub(crate) letters: Option<crate::canvas::Letters>,
     spare_meshes: Vec<MeshId>,
     pub(crate) time: f64,
 }
@@ -409,6 +410,7 @@ impl Default for Renderer {
             mono: None,
             strokes: Vec::new(),
             painter: Painter::default(),
+            letters: None,
             spare_meshes: Vec::new(),
             time: 0.0,
         };

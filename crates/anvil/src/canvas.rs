@@ -14,6 +14,8 @@
 
 use crate::host;
 use crate::math::*;
+use crate::mesh::Mesh;
+use crate::render::*;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,14 +160,14 @@ impl Canvas {
 
 /// Short words on one texture, a cell for each, so any number of them on show is one draw.
 pub struct Labels {
-    pub texture: crate::look::TextureId,
+    pub texture: TextureId,
     cells: Vec<(String, [f32; 4])>,
     /// Width of a cell when its height is 1.
     pub aspect: f32,
 }
 impl Labels {
     /// `draw` paints each word into its cell, which is `width` by `height` pixels with its corner at (0, 0).
-    pub fn new(render: &mut crate::render::Renderer, words: &[&str], width: u32, height: u32, mut draw: impl FnMut(&mut Canvas, &str)) -> Labels {
+    pub fn new(render: &mut Renderer, words: &[&str], width: u32, height: u32, mut draw: impl FnMut(&mut Canvas, &str)) -> Labels {
         let columns = ((words.len() as f32 * height as f32 / width as f32).sqrt().ceil() as u32).max(1);
         let rows = (words.len() as u32).div_ceil(columns).max(1);
         let mut c = Canvas::new(columns * width, rows * height);
@@ -184,6 +186,64 @@ impl Labels {
     /// Where a word is, for [`Painted::uv`](crate::look::Painted::uv) on a `Mesh::plane(labels.aspect, 1.0)`.
     pub fn uv(&self, word: &str) -> Option<[f32; 4]> {
         self.cells.iter().find(|c| c.0 == word).map(|c| c.1)
+    }
+}
+
+/// The plain letters `Renderer::text` writes with, drawn once into one texture.
+pub(crate) struct Letters {
+    look: LookId,
+    card: MeshId,
+    /// Width of each, as a share of the font size.
+    widths: Vec<f32>,
+}
+const FIRST: u32 = 32;
+const COUNT: u32 = 95;
+const COLUMNS: u32 = 16;
+const FONT: &str = "600 60px system-ui";
+const EM: f32 = 60.0;
+/// A cell of the sheet, in pixels, and how far into it a letter starts.
+const CELL: [f32; 2] = [80.0, 80.0];
+const MARGIN: f32 = 10.0;
+
+impl Letters {
+    fn new(render: &mut Renderer) -> Letters {
+        let rows = COUNT.div_ceil(COLUMNS);
+        let mut c = Canvas::new(COLUMNS * CELL[0] as u32, rows * CELL[1] as u32);
+        c.font(FONT).fill("#fff").set("textBaseline", "alphabetic");
+        let mut widths = Vec::new();
+        for i in 0..COUNT {
+            let letter = char::from_u32(FIRST + i).unwrap().to_string();
+            let (x, y) = ((i % COLUMNS) as f32 * CELL[0], (i / COLUMNS) as f32 * CELL[1]);
+            c.text(&letter, x + MARGIN, y + CELL[1] - 20.0, Align::Left);
+            widths.push(text_width(FONT, &letter) / EM);
+        }
+        let texture = render.add_canvas(&c);
+        Letters { look: render.add_look(Look::sheet(texture)), card: render.add_painted(&Mesh::plane(1.0, 1.0)), widths }
+    }
+}
+
+impl Renderer {
+    /// Write a line of plain text for this frame, centred on `at` and facing its +Z. `height` is that of a capital
+    /// letter, in metres. For numbers that change all the time: every line on show is part of one draw. For other
+    /// scripts, fonts and layouts, draw on a [`Canvas`].
+    pub fn text(&mut self, at: &Transform, text: &str, height: f32, color: Vec3) {
+        let letters = self.letters.take().unwrap_or_else(|| Letters::new(self));
+        // Capitals are about 0.72 of the font size.
+        let em = height / 0.72;
+        let index = |c: char| (c as u32).checked_sub(FIRST).filter(|i| *i < COUNT).unwrap_or('?' as u32 - FIRST);
+        let mut x = -0.5 * em * text.chars().map(|c| letters.widths[index(c) as usize]).sum::<f32>();
+        let px = em / EM;
+        for i in text.chars().map(index) {
+            if i > 0 {
+                let place = at.point(vec3(x + (CELL[0] * 0.5 - MARGIN) * px, (CELL[1] * 0.5 - 20.0) * px - height * 0.5, 0.0));
+                let t = Transform { pos: place, rot: at.rot, scale: vec3(CELL[0] * px, CELL[1] * px, 1.0) };
+                let (w, h) = (1.0 / COLUMNS as f32, 1.0 / COUNT.div_ceil(COLUMNS) as f32);
+                let cell = [(i % COLUMNS) as f32 * w, (i / COLUMNS) as f32 * h, w, h];
+                self.paint(Painted::new(letters.card, letters.look).uv(cell).tint(color), &t);
+            }
+            x += letters.widths[i as usize] * em;
+        }
+        self.letters = Some(letters);
     }
 }
 

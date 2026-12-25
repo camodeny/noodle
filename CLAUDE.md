@@ -45,6 +45,9 @@ out → hold (JS-drawn space, saves/restores all GL state it touches) → in onc
 The from-scratch engine. Keep it dependency-free. Read `crates/anvil/README.md` first.
 - Wasm imports are in `host.rs` and implemented by `createHost` in `web/anvil/anvil.js`: change both together. Same for the
   per-frame float block (`FRAME` in `app.rs`).
+- Painted looks: `look.rs` says what they are, `paint.rs` draws them, `shaders/look.glsl` is what their shaders share. Whatever a
+  shader reads per vertex or copy is numbered in both `look.glsl` and `PaintMesh::slot`. `FrameUniforms` mirrors `common.glsl`.
+- After touching them, `tools/webtest/anvil-paint.mjs` compares them with three.js and `anvil-live-paint.mjs` tests live edits.
 - Verify: `cargo test -p anvil`, then `tools/webtest/anvil-shot.mjs <url> <out> flat vr mv` and look at the pictures.
   `mv` runs the multiview path in software Chrome, the only way to exercise the Quest code path without a Quest.
 - GPU timer queries are illegal while a multiview framebuffer is bound: draws get dropped silently.

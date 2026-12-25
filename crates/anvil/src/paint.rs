@@ -653,3 +653,127 @@ impl Renderer {
         self.painter.transient.push((p, *t));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Stage {
+        world: World,
+        render: Renderer,
+        now: f64,
+    }
+    impl Stage {
+        fn new() -> Stage {
+            Stage { world: World::default(), render: Renderer::default(), now: 1.0 }
+        }
+        fn put(&mut self, at: Vec3, look: LookId, change: impl Fn(Painted) -> Painted) -> crate::ecs::Entity {
+            let mesh = self.render.add_painted(&Mesh::unit_box());
+            self.world.spawn((Transform::at(at), change(Painted::new(mesh, look))))
+        }
+        /// One 60th of a second later, from the origin looking along -Z.
+        fn frame(&mut self) -> RenderStats {
+            self.now += 1.0 / 60.0;
+            self.render.time = self.now;
+            let view = View { proj: Mat4::perspective(1.3, 1.6, 0.05, 1000.0), ..Default::default() };
+            self.render.render(&mut self.world, &[view], Vec3::ZERO, false, &[]);
+            self.render.stats
+        }
+        /// How many of the next 60 frames draw the shadows again.
+        fn redraws(&mut self) -> u32 {
+            (0..60).map(|_| self.frame().shadow_redrawn as u32).sum()
+        }
+    }
+    const AHEAD: Vec3 = vec3(0.0, 0.0, -5.0);
+
+    #[test]
+    fn copies_share_a_draw_and_hidden_things_cost_nothing() {
+        let mut s = Stage::new();
+        let look = s.render.add_look(Look::toon(0.3));
+        let cube = s.render.cube;
+        for x in 0..5 {
+            s.world.spawn((Transform::at(AHEAD + Vec3::X * x as f32), Painted::new(cube, look).casts(Casts::No)));
+        }
+        s.frame(); // the shared cube gets buffers of its own
+        let sky = 1;
+        assert_eq!((s.frame().draws, s.frame().instances), (1 + sky, 5));
+        s.put(-AHEAD, look, |p| p.casts(Casts::No)); // behind
+        s.put(AHEAD, look, |p| p.hidden());
+        let group = s.render.add_group(Group { shown: true, near: Some((vec3(0.0, 9.0, -20.0), 15.0)) });
+        s.put(vec3(0.0, 0.0, -20.0), look, |p| p.casts(Casts::No).group(group));
+        assert_eq!(s.frame().draws, 1 + sky);
+        s.render.group_mut(group).near = Some((vec3(0.0, 9.0, -20.0), 21.0));
+        assert_eq!(s.frame().draws, 2 + sky);
+        assert!(s.render.group_on(group));
+        // Half a metre too far, but it was in sight already.
+        s.render.group_mut(group).near = Some((Vec3::Z * -20.0, 19.5));
+        assert_eq!(s.frame().draws, 2 + sky);
+        s.render.group_mut(group).shown = false;
+        assert_eq!(s.frame().draws, 1 + sky);
+    }
+
+    #[test]
+    fn shadows_are_drawn_when_they_change() {
+        let mut s = Stage::new();
+        let toon = s.render.add_look(Look::toon(0.3));
+        let box_ = s.put(AHEAD, toon, |p| p);
+        assert_eq!((s.redraws(), s.redraws()), (1, 0));
+        s.world.get_mut::<Transform>(box_).unwrap().pos.x += 0.1;
+        assert_eq!(s.redraws(), 1);
+        // Neither of these casts one unless told to.
+        let leaves = s.render.add_look(Look::unlit().cutout(0.5).swaying(Sway::MEADOW));
+        let glass = s.render.add_look(Look::unlit().blend(Blend::Alpha));
+        let plant = s.put(AHEAD, leaves, |p| p);
+        s.put(AHEAD, glass, |p| p);
+        assert_eq!((s.redraws(), s.redraws()), (1, 0), "new meshes redraw them once, to be sure");
+        s.world.get_mut::<Painted>(plant).unwrap().casts = Casts::Yes;
+        let n = s.redraws();
+        assert!((29..=31).contains(&n), "a swaying one redraws them 30 times a second, not {n}");
+        s.render.paint_sky.wind = 0.0;
+        s.redraws();
+        assert_eq!(s.redraws(), 0, "no wind, no change");
+        // Far away, nothing it does matters.
+        s.render.paint_sky.wind = 1.0;
+        s.world.get_mut::<Transform>(plant).unwrap().pos.x = 200.0;
+        s.redraws();
+        assert_eq!(s.redraws(), 0);
+    }
+
+    #[test]
+    fn a_stand_in_is_only_for_the_sun() {
+        let mut s = Stage::new();
+        let look = s.render.add_look(Look::toon(0.3));
+        s.put(AHEAD, look, |p| p.casts(Casts::Only));
+        let first = s.frame();
+        assert_eq!((first.draws, first.shadow_redrawn), (2, true), "one into the shadow map, and the sky");
+        assert_eq!(s.frame().draws, 1);
+    }
+
+    #[test]
+    fn see_through_things_go_far_to_near_within_their_order() {
+        let mut s = Stage::new();
+        let (glass, solid) = (s.render.add_look(Look::unlit().blend(Blend::Alpha)), s.render.add_look(Look::unlit()));
+        let near = s.put(vec3(0.0, 0.0, -3.0), glass, |p| p);
+        let far = s.put(vec3(0.0, 0.0, -9.0), glass, |p| p);
+        let label = s.put(vec3(0.0, 0.0, -30.0), glass, |p| p.order(5));
+        let wall = s.put(vec3(0.0, 0.0, -20.0), solid, |p| p);
+        s.frame();
+        let mesh = |s: &Stage, e| s.world.get::<Painted>(e).unwrap().mesh.index() as u32;
+        let order: Vec<_> = s.render.painter.draws.iter().map(|d| d.mesh & 0xff_ffff).collect();
+        assert_eq!(order, [wall, far, near, label].map(|e| mesh(&s, e)));
+    }
+
+    #[test]
+    fn a_swarm_is_one_draw_and_meshes_can_go() {
+        let mut s = Stage::new();
+        let look = s.render.add_look(Look::custom_text("void main() {}"));
+        let fish = Mesh { bounds: Mesh::EVERYWHERE, ..Mesh::unit_box() };
+        let school = s.render.add_swarm(&fish, &[SwarmCopy::new([0.0; 4], [0.0; 4]); 40]);
+        let e = s.world.spawn((Transform::at(-AHEAD), Painted::new(school, look)));
+        assert_eq!((s.frame().draws, s.frame().instances), (2, 40));
+        s.world.despawn(e);
+        s.render.remove_painted(school);
+        assert_eq!(s.frame().draws, 1);
+        assert_eq!(s.render.add_painted(&fish), school, "its number is used again");
+    }
+}
