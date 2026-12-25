@@ -5,8 +5,9 @@ math, entities, physics, rendering, scenes, input and interactions are all in th
 
 ```sh
 ./forge web anvil_sandbox        # play it, with live updates (add ?emulate to the URL for a pretend Quest 3)
-cargo test -p anvil              # engine logic, including a scripted grab, carry and throw
+cargo test -p anvil              # engine logic, a scripted grab and throw, and odd experiments (`torture*.rs`)
 cd tools/webtest && npm i && node anvil-live.mjs   # edits code, a shader and a level during a VR session
+node anvil-chaos.mjs             # late updates, broken levels, crashes, flailing hands (after ./forge build-web anvil_sandbox)
 ```
 
 ## How a frame works

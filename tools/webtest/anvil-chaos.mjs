@@ -64,6 +64,18 @@ try {
     await page.close();
   }
 
+  page = await vr();
+  const back = await page.evaluate(async () => {
+    const f = window.forge, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    f.game.frame = () => { throw new Error('made-up crash'); };
+    await wait(300);
+    const said = document.getElementById('status').textContent, alive = !!f.state.session;
+    await f.swapCode('game.wasm'); await wait(300);
+    return { said, alive, bodies: f.game.stats()[4] };
+  });
+  check('a crash keeps VR open and the next build brings the game back', back.alive && back.said.includes('made-up crash') && back.bodies > 20 && (await frames(page)) > 10, JSON.stringify(back));
+  await page.close();
+
   // Twenty seconds of flailing with live updates landing in the middle of it.
   page = await vr();
   const end = await page.evaluate(async () => {

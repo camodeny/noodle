@@ -93,8 +93,13 @@ impl Engine {
         }
     }
 
+    /// Pick something up. Fixed things can't be, and a full hand lets go of what it had first.
     pub fn grab(&mut self, side: Side, e: Entity) {
         let (Some(grab), Some(rigid)) = (self.world.get::<Grabbable>(e).copied(), self.world.get::<Rigid>(e).copied()) else { return };
+        if self.physics.body(rigid.0).kind == BodyKind::Static || self.held(side) == Some(e) {
+            return;
+        }
+        self.release(side);
         // Taking it from the other hand.
         for f in &mut self.focus {
             if f.holding.is_some_and(|h| h.entity == e) {
@@ -124,6 +129,10 @@ impl Engine {
         let arm = b.pos - hand.grip.pos;
         b.vel = (hand.velocity + hand.angular.cross(arm)) * scale;
         b.ang = hand.angular;
+        if b.kind != BodyKind::Dynamic {
+            // Nothing would ever slow it down again.
+            (b.vel, b.ang) = (Vec3::ZERO, Vec3::ZERO);
+        }
         let velocity = b.vel;
         self.emit(Event::Released { entity: h.entity, side, velocity });
     }
@@ -132,6 +141,22 @@ impl Engine {
         let h = self.focus[side as usize].holding?;
         let hand = self.input.hand(side);
         Some((h.entity, if h.by_ray { hand.aim } else { hand.grip }.compose(&h.offset)))
+    }
+
+    /// When the player teleports or snap-turns, held things jump with them instead of flying there through the scenery.
+    pub(crate) fn bring_along(&mut self) {
+        let (was, now) = (self.last_rig, self.input.rig);
+        self.last_rig = now;
+        let turned = (now.rot * was.rot.conj()).to_rotation_vector().len();
+        if was.pos.distance(now.pos) < 0.3 && turned < 0.1 {
+            return;
+        }
+        for side in Side::BOTH {
+            let Some(rigid) = self.held(side).and_then(|e| self.world.get::<Rigid>(e).copied()) else { continue };
+            let b = self.physics.body(rigid.0);
+            let to = now.compose(&was.relative(&Transform::new(b.pos, b.rot)));
+            self.physics.teleport(rigid.0, to.pos, to.rot);
+        }
     }
 
     /// Steer held objects by velocity, so they still bump into the world.

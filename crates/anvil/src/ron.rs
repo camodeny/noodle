@@ -36,7 +36,7 @@ impl Value {
 }
 
 pub fn parse(src: &str) -> Result<Value, String> {
-    let mut p = Parser { s: src.as_bytes(), i: 0 };
+    let mut p = Parser { s: src.as_bytes(), i: 0, depth: 0 };
     let v = p.value()?;
     p.space();
     if p.i < p.s.len() { Err(p.err("unexpected text after the end")) } else { Ok(v) }
@@ -45,7 +45,10 @@ pub fn parse(src: &str) -> Result<Value, String> {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
+/// Brackets inside brackets. Far more than a level needs, far less than the stack holds.
+const DEEPEST: usize = 64;
 
 impl Parser<'_> {
     fn err(&self, m: &str) -> String {
@@ -81,6 +84,15 @@ impl Parser<'_> {
         String::from_utf8_lossy(&self.s[a..self.i]).into_owned()
     }
     fn value(&mut self) -> Result<Value, String> {
+        self.depth += 1;
+        if self.depth > DEEPEST {
+            return Err(self.err("too many brackets inside each other"));
+        }
+        let v = self.one_value();
+        self.depth -= 1;
+        v
+    }
+    fn one_value(&mut self) -> Result<Value, String> {
         self.space();
         match self.peek() {
             b'"' => {
@@ -121,7 +133,11 @@ impl Parser<'_> {
                     self.i += 1;
                 }
                 let t = String::from_utf8_lossy(&self.s[a..self.i]).replace('_', "");
-                t.parse().map(Value::Num).map_err(|_| self.err(&format!("'{t}' isn't a number")))
+                match t.parse::<f32>() {
+                    Ok(n) if n.is_finite() => Ok(Value::Num(n)),
+                    Ok(_) => Err(self.err(&format!("'{t}' is too big"))),
+                    Err(_) => Err(self.err(&format!("'{t}' isn't a number"))),
+                }
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let name = self.ident();

@@ -27,7 +27,8 @@ pub struct Name(pub String);
 #[derive(Clone, Copy, Debug)]
 pub struct Rigid(pub BodyId);
 /// Component: belongs to the loaded scene and goes away with it.
-pub struct FromScene;
+/// Holds a number made from its name, by which a code change finds the same thing again.
+pub struct FromScene(pub u32);
 /// Component: can be pointed at and clicked with the trigger.
 pub struct Clickable;
 /// Component: hands can pick this up.
@@ -68,6 +69,8 @@ pub struct Engine {
     pub show_hands: bool,
     pub(crate) focus: [Focus; 2],
     pub(crate) moving: Moving,
+    /// Where the player was last frame.
+    pub(crate) last_rig: Transform,
     pub(crate) scene_placed: bool,
     pub(crate) capsules: Vec<((u32, u32), MeshId)>,
     scene: Option<String>,
@@ -90,6 +93,7 @@ impl Engine {
             show_hands: true,
             focus: Default::default(),
             moving: Default::default(),
+            last_rig: Transform::default(),
             scene_placed: false,
             capsules: Vec::new(),
             scene: None,
@@ -145,12 +149,16 @@ impl Engine {
         host::tone(from, to, seconds, volume, noise, p.x, p.y, p.z);
     }
 
-    /// Player position and every moving body, so a code change can pick up where the old build left off.
+    /// Player position, which level this is, and every moving body with its key, so a code change can pick up where the
+    /// old build left off. Keys are split in two because not every pattern of 32 bits survives being a float.
     fn snapshot(&self) -> Vec<f32> {
         let r = &self.input.rig;
+        let split = |k: u32| [(k >> 16) as f32, (k & 0xffff) as f32];
         let mut out = vec![r.pos.x, r.pos.y, r.pos.z, r.rot.x, r.rot.y, r.rot.z, r.rot.w];
-        for b in self.scene_bodies() {
+        out.extend(split(self.scene_key()));
+        for (key, b) in self.scene_bodies() {
             let b = self.physics.body(b);
+            out.extend(split(key));
             for v in [b.pos, b.vel, b.ang] {
                 out.extend([v.x, v.y, v.z]);
             }
@@ -158,31 +166,36 @@ impl Engine {
         }
         out
     }
-    fn scene_bodies(&self) -> Vec<BodyId> {
-        (0..self.physics.bodies.len() as u32)
-            .filter(|i| {
-                let b = self.physics.body(*i);
-                b.kind == BodyKind::Dynamic && b.entity.is_some_and(|e| self.world.has::<FromScene>(e))
-            })
-            .collect()
+    fn scene_key(&self) -> u32 {
+        scene::key(self.scene.as_deref().unwrap_or(""), 0)
+    }
+    fn scene_bodies(&self) -> Vec<(u32, BodyId)> {
+        let key = |b: &BodyState| {
+            let e = b.entity.filter(|_| b.kind == BodyKind::Dynamic)?;
+            self.world.get::<FromScene>(e).map(|s| s.0)
+        };
+        self.physics.bodies.iter().enumerate().filter_map(|(i, b)| Some((key(b)?, i as BodyId))).collect()
     }
     fn apply_snapshot(&mut self, s: &[f32]) {
-        if s.len() < 7 {
+        const HEAD: usize = 9;
+        if s.len() < HEAD || !s.iter().all(|v| v.is_finite()) {
             return;
         }
         let v = |i: usize| vec3(s[i], s[i + 1], s[i + 2]);
         let q = |i: usize| Quat { x: s[i], y: s[i + 1], z: s[i + 2], w: s[i + 3] };
+        let key = |i: usize| (s[i] as u32) << 16 | s[i + 1] as u32;
         self.input.rig = Transform::new(v(0), q(3));
         self.scene_placed = true;
-        let ids = self.scene_bodies();
-        // Only if the level still has the same things in it.
-        if s.len() == 7 + ids.len() * 13 {
-            for (k, id) in ids.into_iter().enumerate() {
-                let i = 7 + k * 13;
-                self.physics.teleport(id, v(i), q(i + 9));
-                let b = self.physics.body_mut(id);
-                (b.vel, b.ang) = (v(i + 3), v(i + 6));
-            }
+        if key(7) != self.scene_key() {
+            return;
+        }
+        let saved: std::collections::HashMap<u32, usize> = (HEAD..s.len()).step_by(15).filter(|i| i + 15 <= s.len()).map(|i| (key(i), i + 2)).collect();
+        // Things the new level doesn't have are dropped; things the old one didn't have stay where the level puts them.
+        for (key, id) in self.scene_bodies() {
+            let Some(&i) = saved.get(&key) else { continue };
+            self.physics.teleport(id, v(i), q(i + 9));
+            let b = self.physics.body_mut(id);
+            (b.vel, b.ang) = (v(i + 3), v(i + 6));
         }
     }
 
@@ -270,6 +283,7 @@ impl Runtime {
         e.time = now;
         e.read_input(&self.frame);
         e.locomotion();
+        e.bring_along();
         let rig = e.input.rig;
         for h in &mut e.input.hands {
             h.track(now, &rig);

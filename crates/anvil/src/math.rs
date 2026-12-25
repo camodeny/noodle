@@ -178,6 +178,9 @@ impl Quat {
         let i = 1.0 / l;
         Quat { x: self.x * i, y: self.y * i, z: self.z * i, w: self.w * i }
     }
+    pub fn is_finite(self) -> bool {
+        (self.x + self.y + self.z + self.w).is_finite()
+    }
     /// Advance by a small rotation vector.
     pub fn integrate(self, w: Vec3) -> Quat {
         let d = Quat { x: w.x * 0.5, y: w.y * 0.5, z: w.z * 0.5, w: 0.0 } * self;

@@ -59,7 +59,6 @@ impl Play {
 
 /// Astra: take a second thing in a full hand, then let go of everything.
 #[test]
-#[ignore = "known bug"]
 fn both_things_fall() {
     let mut g = Play::new(SCENE);
     g.go(5);
@@ -75,7 +74,6 @@ fn both_things_fall() {
 
 /// Press reset a few times, then save code. Everything should stay where it is.
 #[test]
-#[ignore = "known bug"]
 fn code_swap_after_resets() {
     let mut worst = 0.0f32;
     for resets in 0..5 {
@@ -99,7 +97,6 @@ fn code_swap_after_resets() {
 
 /// Astra: save a level with two lines swapped.
 #[test]
-#[ignore = "known bug"]
 fn code_swap_after_reordering_the_level() {
     let mut old = Play::new(SCENE);
     old.go(60);
@@ -136,7 +133,6 @@ fn code_swap_while_holding() {
 
 /// Astra: numbers too big to be numbers must be refused, leaving the level alone.
 #[test]
-#[ignore = "known bug"]
 fn absurd_levels_are_refused() {
     let mut bad = Vec::new();
     for e in [
@@ -147,6 +143,9 @@ fn absurd_levels_are_refused() {
         "shape: Sphere(-1), pos: (0,3,0), body: Dynamic",
         "shape: Box((1,1,1)), pos: \"up a bit\", body: Dynamic",
         "shape: Box((1,1,1)), pos: (0,3,0), body: Dynamc",
+        "shape: Box((1,1,1)), mass: 0, body: Dynamic",
+        "shape: Box((1,1,1)), grabbable: 1, body: Dynamic",
+        "light: Sunn(illuminance: 1)",
     ] {
         let mut g = Play::new(SCENE);
         // A neighbour, so there is something to collide with.
@@ -191,7 +190,6 @@ fn highlight_survives_the_other_hand_leaving() {
 
 /// Astra: the grip pose drops out for one frame and the page falls back to the aim pose, 15 cm away.
 #[test]
-#[ignore = "known bug"]
 fn tracking_hiccup_is_not_a_throw() {
     let mut g = Play::new(SCENE);
     let p = vec3(0.0, 1.0, -1.0);
@@ -228,7 +226,6 @@ fn tracking_hiccup_is_not_a_throw() {
 
 /// Grab the scenery and swing it.
 #[test]
-#[ignore = "known bug"]
 fn grabbing_something_fixed() {
     let mut g = Play::new(SCENE);
     g.go(60);
@@ -254,7 +251,6 @@ fn grabbing_something_fixed() {
 
 /// Turn and teleport while carrying something: it should come along, and nothing should be flattened on the way.
 #[test]
-#[ignore = "known bug"]
 fn teleport_with_full_hands() {
     let mut scene = SCENE.trim_end().trim_end_matches("])").to_string();
     for i in 0..5 {
@@ -309,6 +305,10 @@ fn monkey_with_a_headset() {
         g.now += [1.0 / 90.0, 1.0 / 90.0, 1.0 / 120.0, 0.05, 0.0, 3.0][(rnd() * rnd() * 6.0) as usize] as f64;
         let now = g.now;
         g.r.tick(now);
+        // Keep them near the toys.
+        if i % 300 == 299 {
+            g.r.engine.input.rig = Transform::at(vec3(0.0, 0.0, 1.0));
+        }
         if i % 5000 == 4999 {
             g.r.engine.asset("s", SCENE.as_bytes());
         }

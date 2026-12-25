@@ -74,6 +74,8 @@ pub struct BodyState {
     still: f32,
     size: f32,
     used: bool,
+    /// Just added or teleported: whatever sleeps where it landed has to take notice.
+    fresh: bool,
     // Derived each step.
     r: Mat3,
     aabb: (Vec3, Vec3),
@@ -190,6 +192,8 @@ pub struct Physics {
     islands: Vec<u32>,
     woken: Vec<BodyId>,
     stamp: u32,
+    /// Something is under a much heavier thing, which takes finer steps to hold up.
+    strained: bool,
 }
 
 /// The little of each body that finding pairs needs, packed together.
@@ -200,12 +204,17 @@ struct Bounds {
     to: f32,
     id: BodyId,
     idle: bool,
+    /// Can't be pushed at all.
+    fixed: bool,
 }
 
 /// Pairs waiting for company before a block is closed. More means fuller blocks but more searching.
 const OPEN: usize = 12;
 const SLEEP_AFTER: f32 = 0.5;
 const SLOP: f32 = 0.001;
+/// Speed limits, in m/s and rad/s. Past these a number is a mistake, and one mistake would spread to everything it touches.
+const FASTEST: f32 = 1000.0;
+const FASTEST_SPIN: f32 = 250.0;
 
 impl Default for Physics {
     fn default() -> Self {
@@ -228,15 +237,23 @@ impl Default for Physics {
             islands: Vec::new(),
             woken: Vec::new(),
             stamp: 0,
+            strained: false,
         }
     }
 }
 
 impl Physics {
     pub fn add(&mut self, body: &Body, pos: Vec3, rot: Quat, entity: Option<Entity>) -> BodyId {
+        let mut body = body.clone();
+        let turn = body.shape.unit_inertia();
+        let size = body.shape.world_half(&Mat3::from_quat(Quat::IDENTITY));
+        if !(turn.is_finite() && size.is_finite() && size.x.min(size.y).min(size.z) > 0.0) {
+            crate::error!("a body with an impossible size was made 1 cm small: {:?}", body.shape);
+            body.shape = Shape::Sphere(0.01);
+        }
         let dynamic = body.kind == BodyKind::Dynamic;
         let mass = body.mass.unwrap_or_else(|| body.shape.volume() * 1000.0).max(1e-3);
-        let i = body.shape.unit_inertia() * mass;
+        let i = (body.shape.unit_inertia() * mass).max(Vec3::splat(1e-12));
         let mut state = BodyState {
             entity,
             kind: body.kind,
@@ -255,9 +272,11 @@ impl Physics {
             still: 0.0,
             size: body.shape.world_half(&Mat3::from_quat(Quat::IDENTITY)).max_element(),
             used: true,
+            fresh: true,
             r: Mat3::ZERO,
             aabb: (Vec3::ZERO, Vec3::ZERO),
         };
+        state.sanitise();
         state.refresh(0.0);
         let id = match self.free.pop() {
             Some(id) => {
@@ -315,7 +334,8 @@ impl Physics {
         let (lo, hi) = self.bodies[id as usize].aabb;
         self.wake_near(lo, hi);
         let b = self.body_mut(id);
-        (b.pos, b.rot) = (pos, rot);
+        (b.pos, b.rot, b.fresh) = (pos, rot, true);
+        b.sanitise();
         b.refresh(0.0);
     }
     pub fn contacts(&self) -> usize {
@@ -366,6 +386,7 @@ impl Physics {
         self.bury();
         self.stamp = self.stamp.wrapping_add(1);
         for b in self.bodies.iter_mut().filter(|b| b.used && b.kind != BodyKind::Static && !b.asleep) {
+            b.sanitise();
             b.refresh(dt);
         }
         self.broadphase();
@@ -389,7 +410,7 @@ impl Physics {
         self.sweep.clear();
         self.sweep.extend(self.order.iter().map(|&id| {
             let b = &self.bodies[id as usize];
-            Bounds { from: b.aabb.0.x, to: b.aabb.1.x, id, idle: b.inv_mass == 0.0 || b.asleep }
+            Bounds { from: b.aabb.0.x, to: b.aabb.1.x, id, idle: b.idle(), fixed: b.inv_mass == 0.0 }
         }));
         // The other two axes, four bodies to a register: low Y, high Y, low Z, high Z.
         self.sides.clear();
@@ -417,9 +438,10 @@ impl Physics {
                 let apart = (ly - bhy).max(bly - hy).max((lz - bhz).max(blz - hz));
                 let mut hits = apart.not_positive() & wanted;
                 while hits != 0 {
-                    let b = self.sweep[group * 4 + hits.trailing_zeros() as usize];
+                    let b = self.sweep.get(group * 4 + hits.trailing_zeros() as usize);
                     hits &= hits - 1;
-                    if b.from <= a.to && !(a.idle && b.idle) {
+                    let Some(b) = b else { break };
+                    if b.from <= a.to && !(a.idle && b.idle) && !(a.fixed && b.fixed) {
                         self.pairs.push((a.id.min(b.id) as u64) << 32 | a.id.max(b.id) as u64);
                     }
                 }
@@ -455,9 +477,9 @@ impl Physics {
         let mut open = [0usize; OPEN];
         let mut open_count = 0;
         let mut olds = self.cache_old.iter().peekable();
-        let idle = |b: &BodyState| b.asleep || b.inv_mass == 0.0;
+        self.strained = false;
         // Pairs asleep together aren't looked at, but their memory is kept for when they wake.
-        let keep = |c: &Cached, bodies: &[BodyState]| idle(&bodies[(c.key >> 32) as usize]) && idle(&bodies[c.key as u32 as usize]);
+        let keep = |c: &Cached, bodies: &[BodyState]| bodies[(c.key >> 32) as usize].idle() && bodies[c.key as u32 as usize].idle();
 
         for &key in &self.pairs {
             let mut old = Cached::default();
@@ -485,16 +507,25 @@ impl Physics {
                 Cached { stamp: self.stamp, pressed: false, ..old }
             } else {
                 let mut new = Cached { key, known: true, rel, stamp: self.stamp, drag: old.drag, twist: old.twist, ..Default::default() };
-                let (pa, pb) = (Pose { p: a.pos, r: a.r }, Pose { p: b.pos, r: b.r });
-                if let Some(m) = collide(&a.shape, &pa, &b.shape, &pb, 0.01 + reach) {
+                let mut at = (a.pose(0.0), b.pose(0.0));
+                let mut hit = collide(&a.shape, &at.0, &b.shape, &at.1, 0.01 + reach);
+                // Fast and not touching yet: which way will they meet, if at all?
+                if reach > 0.01 && hit.is_some_and(|m| m.gap() > 0.005) {
+                    hit = meet(a, b, dt, reach, hit.unwrap()).map(|(m, pa, pb)| {
+                        at = (pa, pb);
+                        m
+                    });
+                }
+                if let Some(m) = hit {
+                    let (pa, pb) = at;
                     new.count = m.count;
                     new.normal = a.r.tmul(m.normal);
                     for (p, out) in m.points[..m.count].iter().zip(&mut new.points) {
                         let half = m.normal * (p.sep * 0.5);
-                        let la = a.r.tmul(p.pos - half - a.pos);
+                        let la = pa.r.tmul(p.pos - half - pa.p);
                         // Start from last step's answer for the same point.
                         let push = old.points[..old.count].iter().find(|o| (o.0 - la).len2() < 0.0004).map_or(0.0, |o| o.2);
-                        *out = (la, b.r.tmul(p.pos + half - b.pos), push);
+                        *out = (la, pb.r.tmul(p.pos + half - pb.p), push);
                     }
                 }
                 new
@@ -512,12 +543,15 @@ impl Physics {
                 continue;
             }
             for (id, x, other) in [(ia, a, b), (ib, b, a)] {
-                if x.asleep && (other.vel.len2() > 0.01 || other.keep_awake) && !self.woken.contains(&id) {
+                if x.asleep && (other.vel.len2() > 0.01 || other.keep_awake || other.fresh || other.drives()) && !self.woken.contains(&id) {
                     self.motion[id as usize].0[0] = lane(x.vel, x.inv_mass);
                     self.inertia[id as usize] = inertia(x);
                     self.woken.push(id);
                 }
             }
+
+            let (over, under) = if n.y > 0.0 { (b, a) } else { (a, b) };
+            self.strained |= n.y.abs() > 0.5 && over.inv_mass > 0.0 && under.inv_mass > over.inv_mass * 30.0;
 
             // Join a block that doesn't involve either body yet. Things that can't move may appear any number of times.
             let clash = |k: &Block, id: u32| self.bodies[id as usize].inv_mass > 0.0 && (k.a.contains(&id) || k.b.contains(&id));
@@ -545,13 +579,13 @@ impl Physics {
             let t0 = n.any_perp();
             let t = [t0, n.cross(t0)];
             k.n.set(l, n);
-            let mut spots = [Vec3::ZERO; 4];
-            let mut mid = Vec3::ZERO;
+            // Each body is pushed at the spot on its own surface. A point halfway between would do when they touch, but
+            // something fast is still far off, and would be spun rather than stopped.
+            let (mut mid_a, mut mid_b) = (Vec3::ZERO, Vec3::ZERO);
             for (i, p) in new.points[..new.count].iter().enumerate() {
-                let (on_a, on_b) = (a.pos + a.r * p.0, b.pos + b.r * p.1);
-                spots[i] = (on_a + on_b) * 0.5;
-                mid += spots[i];
-                let (arm_a, arm_b) = (spots[i] - a.pos, spots[i] - b.pos);
+                let (arm_a, arm_b) = (a.r * p.0, b.r * p.1);
+                mid_a += arm_a;
+                mid_b += arm_b;
                 let r = &mut k.points[i];
                 // The arms sit in `ra` and `rb` until `prepare` turns them into the real thing.
                 r.row.ra.set(l, arm_a);
@@ -560,14 +594,15 @@ impl Physics {
                 r.sep.set(l, seps[i]);
                 r.approach.set(l, ((b.vel + b.ang.cross(arm_b)) - (a.vel + a.ang.cross(arm_a))).dot(n));
             }
-            mid *= 1.0 / new.count as f32;
+            mid_a *= 1.0 / new.count as f32;
+            mid_b *= 1.0 / new.count as f32;
             for (i, t) in t.iter().enumerate() {
                 k.t[i].set(l, *t);
-                k.tangent[i].ra.set(l, mid - a.pos);
-                k.tangent[i].rb.set(l, mid - b.pos);
+                k.tangent[i].ra.set(l, mid_a);
+                k.tangent[i].rb.set(l, mid_b);
                 k.tangent[i].impulse.set(l, new.drag.dot(*t));
             }
-            let spread = spots[..new.count].iter().map(|p| (*p - mid).len()).sum::<f32>() / new.count as f32;
+            let spread = new.points[..new.count].iter().map(|p| (a.r * p.0 - mid_a).len()).sum::<f32>() / new.count as f32;
             let (friction, bounce) = ((a.friction * b.friction).sqrt(), a.restitution.max(b.restitution));
             k.twist.set(l, new.twist);
             k.twist_grip.set(l, friction * spread);
@@ -631,10 +666,12 @@ impl Physics {
 
     fn solve(&mut self, dt: f32) {
         // Fewer substeps per frame at higher frame rates: what matters is how many there are each second.
-        let substeps = (dt * self.substep_rate - 0.01).ceil().clamp(2.0, 8.0);
+        // Holding up something far heavier takes smaller, stiffer steps.
+        let finer = if self.strained { 2.0 } else { 1.0 };
+        let substeps = (dt * self.substep_rate - 0.01).ceil().clamp(2.0, 8.0) * finer;
         let h = dt / substeps;
         // Soft contact: a stiff, heavily damped spring that eases out overlap without popping.
-        let omega = std::f32::consts::TAU * (0.25 / h).min(60.0);
+        let omega = std::f32::consts::TAU * (0.25 / h).min(60.0 * finer);
         let a1 = 20.0 + h * omega;
         let a2 = h * omega * a1;
         let soft = [omega / a1, a2 / (1.0 + a2), 1.0 / (1.0 + a2)];
@@ -714,14 +751,14 @@ impl Physics {
                     let [x, y, z, _] = m.0[i].array();
                     vec3(x, y, z)
                 };
-                b.pos += v(2);
-                b.rot = b.rot.integrate(v(3));
+                let (pos, rot) = (b.pos + v(2), b.rot.integrate(v(3)));
+                if pos.is_finite() && rot.is_finite() {
+                    (b.pos, b.rot) = (pos, rot);
+                }
                 if b.kind == BodyKind::Dynamic {
                     (b.vel, b.ang) = (v(0), v(1));
                 }
-                if !b.pos.is_finite() {
-                    (b.pos, b.vel, b.ang) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
-                }
+                b.sanitise();
                 b.refresh(0.0);
             }
         }
@@ -745,8 +782,16 @@ impl Physics {
                 let (x, y) = (root(&mut self.islands, a), root(&mut self.islands, b));
                 self.islands[x as usize] = y;
             }
+            // Nothing dozes off on a moving lift.
+            for (x, y) in [(a, b), (b, a)] {
+                if self.bodies[y as usize].drives() {
+                    self.bodies[x as usize].still = 0.0;
+                    self.bodies[x as usize].fresh = true;
+                }
+            }
         }
         let mut least = vec![f32::MAX; self.bodies.len()];
+        let heavy = self.gravity.len();
         for i in 0..self.bodies.len() {
             let b = &mut self.bodies[i];
             if !b.used || b.kind != BodyKind::Dynamic || b.asleep {
@@ -758,7 +803,10 @@ impl Physics {
                 // Real materials don't roll forever: without this a ball on a stack creeps until the stack falls.
                 b.ang *= 1.0 / (1.0 + 8.0 * dt);
             }
-            let calm = b.vel.len() + spin < 0.06 && !b.keep_awake;
+            // Without gravity, slow isn't the same as resting: leave drifting things alone.
+            let limit = if heavy * b.gravity.abs() > 0.01 { 0.06 } else { 0.001 };
+            // `fresh` here means riding on something that moves.
+            let calm = b.vel.len() + spin < limit && !b.keep_awake && !b.fresh;
             b.still = if calm { b.still + dt } else { 0.0 };
             let r = root(&mut self.islands, i as u32) as usize;
             least[r] = least[r].min(b.still);
@@ -771,6 +819,7 @@ impl Physics {
                 (b.vel, b.ang) = (Vec3::ZERO, Vec3::ZERO);
             }
         }
+        self.bodies.iter_mut().for_each(|b| b.fresh = false);
     }
 }
 
@@ -875,6 +924,32 @@ fn iterate<const SOFT: bool>(blocks: &mut [Block], motion: &mut [Motion], soft: 
     }
 }
 
+/// Follow two bodies through the coming step to where they first touch. Contact found where they are now would block the
+/// whole plane between them, and something flying just past a corner would bounce off thin air.
+/// Each jump is never further than they could close, whichever way they turn.
+fn meet(a: &BodyState, b: &BodyState, dt: f32, reach: f32, first: Manifold) -> Option<(Manifold, Pose, Pose)> {
+    // Turning moves the far corners; gravity and pushes can add a little speed on the way.
+    let extra = 1.8 * (a.ang.len() * a.size + b.ang.len() * b.size) + 0.1;
+    let (mut t, mut m, mut at) = (0.0, first, (a.pose(0.0), b.pose(0.0)));
+    for _ in 0..16 {
+        let gap = m.gap();
+        if gap < 0.002 {
+            break;
+        }
+        let closing = (a.vel - b.vel).dot(m.normal) + extra;
+        if closing <= 0.0 {
+            return None;
+        }
+        t += (gap - 0.001) / closing;
+        if t > dt {
+            return None;
+        }
+        at = (a.pose(t), b.pose(t));
+        m = collide(&a.shape, &at.0, &b.shape, &at.1, 0.01 + reach)?;
+    }
+    Some((m, at.0, at.1))
+}
+
 fn overlap(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
     a.0.x <= b.1.x && b.0.x <= a.1.x && a.0.y <= b.1.y && b.0.y <= a.1.y && a.0.z <= b.1.z && b.0.z <= a.1.z
 }
@@ -883,6 +958,34 @@ impl BodyState {
     pub fn wake(&mut self) {
         self.asleep = false;
         self.still = 0.0;
+    }
+    /// A kinematic body on the move.
+    fn drives(&self) -> bool {
+        self.kind == BodyKind::Kinematic && self.vel.len2() + self.ang.len2() > 0.0
+    }
+    /// Two idle bodies can't have anything to do with each other.
+    fn idle(&self) -> bool {
+        !self.fresh && (self.asleep || self.inv_mass == 0.0 && !self.drives())
+    }
+    /// Where it will be in `t` seconds if nothing gets in the way.
+    fn pose(&self, t: f32) -> Pose {
+        if t == 0.0 {
+            return Pose { p: self.pos, r: self.r };
+        }
+        Pose { p: self.pos + self.vel * t, r: Mat3::from_quat(self.rot.integrate(self.ang * t)) }
+    }
+    /// Throw out numbers that aren't numbers before they reach anything else.
+    fn sanitise(&mut self) {
+        if !self.pos.is_finite() {
+            let last = (self.aabb.0 + self.aabb.1) * 0.5;
+            self.pos = if last.is_finite() { last } else { Vec3::ZERO };
+        }
+        if !self.rot.is_finite() {
+            self.rot = Quat::IDENTITY;
+        }
+        for (v, most) in [(&mut self.vel, FASTEST), (&mut self.ang, FASTEST_SPIN)] {
+            *v = if v.is_finite() { v.clamp_len(most) } else { Vec3::ZERO };
+        }
     }
     /// World bounds as (min, max).
     pub fn bounds(&self) -> (Vec3, Vec3) {

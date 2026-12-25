@@ -60,26 +60,37 @@ pub struct Hand {
 }
 
 impl Hand {
-    /// Velocity over the last 80 ms, in tracking space so teleporting never counts as a throw.
+    /// Velocity over the last 80 ms, in tracking space so teleporting never counts as a throw. The fastest and slowest
+    /// thirds are left out: when tracking slips for a frame, the hand seems to jump away and back.
     pub(crate) fn track(&mut self, now: f64, rig: &Transform) {
+        (self.velocity, self.angular) = (Vec3::ZERO, Vec3::ZERO);
         if !self.tracked {
             self.recorded = 0;
-            (self.velocity, self.angular) = (Vec3::ZERO, Vec3::ZERO);
             return;
         }
         self.history[self.recorded % HISTORY] = (now, self.grip_local);
         self.recorded += 1;
-        let first = self.recorded.saturating_sub(HISTORY);
-        let Some((t0, old)) = (first..self.recorded).map(|i| self.history[i % HISTORY]).find(|(t, _)| now - t <= 0.08) else {
-            return;
-        };
-        let dt = (now - t0) as f32;
-        if dt > 0.004 {
-            self.velocity = rig.rot * ((self.grip_local.pos - old.pos) / dt);
-            self.angular = rig.rot * ((self.grip_local.rot * old.rot.conj()).to_rotation_vector() / dt);
-        } else {
-            (self.velocity, self.angular) = (Vec3::ZERO, Vec3::ZERO);
+        let mut moves = [[0.0f32; HISTORY]; 6];
+        let mut n = 0;
+        for i in self.recorded.saturating_sub(HISTORY)..self.recorded - 1 {
+            let ((t0, a), (t1, b)) = (self.history[i % HISTORY], self.history[(i + 1) % HISTORY]);
+            let dt = (t1 - t0) as f32;
+            if now - t0 > 0.08 || dt < 0.001 {
+                continue;
+            }
+            let (v, w) = ((b.pos - a.pos) / dt, (b.rot * a.rot.conj()).to_rotation_vector() / dt);
+            [v.x, v.y, v.z, w.x, w.y, w.z].into_iter().zip(&mut moves).for_each(|(x, m)| m[n] = x);
+            n += 1;
         }
+        if n == 0 {
+            return;
+        }
+        let [x, y, z, a, b, c] = moves.map(|mut m| {
+            m[..n].sort_unstable_by(f32::total_cmp);
+            let middle = &m[n / 3..n - n / 3];
+            middle.iter().sum::<f32>() / middle.len() as f32
+        });
+        (self.velocity, self.angular) = (rig.rot * vec3(x, y, z), rig.rot * vec3(a, b, c));
     }
 }
 

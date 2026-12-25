@@ -41,6 +41,61 @@ const KEYS: [&str; 17] = [
     "grabbable", "clickable", "restitution", "friction",
 ];
 
+/// Is every field the kind of thing it should be?
+fn check(e: &Value) -> Result<(), String> {
+    for key in ["pos", "rot", "scale", "color", "emissive"] {
+        if e.get(key).is_some_and(|v| floats::<3>(v).is_none()) {
+            return Err(format!("`{key}` needs three numbers"));
+        }
+    }
+    for key in ["mass", "friction", "restitution", "roughness", "metallic"] {
+        match e.get(key).map(Value::num) {
+            Some(None) => return Err(format!("`{key}` needs a number")),
+            Some(Some(n)) if n < 0.0 || key == "mass" && n == 0.0 => return Err(format!("`{key}` can't be {n}")),
+            _ => {}
+        }
+    }
+    for key in ["grabbable", "clickable"] {
+        if e.get(key).is_some_and(|v| !matches!(v, Value::Bool(_))) {
+            return Err(format!("`{key}` is either true or false"));
+        }
+    }
+    for key in ["name", "tag"] {
+        if e.get(key).is_some_and(|v| v.str().is_none()) {
+            return Err(format!("`{key}` needs \"quotes\""));
+        }
+    }
+    if let Some(b) = e.get("body")
+        && !["Static", "Dynamic", "Kinematic"].contains(&b.name())
+    {
+        return Err(format!("`body` is Static, Dynamic or Kinematic, not `{}`", b.name()));
+    }
+    if let Some(l) = e.get("light")
+        && !["Sun", "Point"].contains(&l.name())
+    {
+        return Err(format!("`light` is Sun or Point, not `{}`", l.name()));
+    }
+    if let Some(s) = e.get("shape") {
+        let (kind, size) = shape(s).ok_or("can't read its shape")?;
+        let size = size * v3(e, "scale").unwrap_or(Vec3::ONE);
+        // Only a capsule may have no length; the last two numbers of round things go unused.
+        let least = match kind {
+            Kind::Box => size.x.min(size.y).min(size.z),
+            Kind::Sphere | Kind::Capsule => size.x,
+            Kind::Cylinder => size.x.min(size.y),
+        };
+        if least <= 0.0 || size.y < 0.0 || !size.is_finite() || size.max_element() > 1e5 {
+            return Err("its shape must be bigger than nothing, and under 100 km".into());
+        }
+    }
+    Ok(())
+}
+
+/// A number for the `nth` thing with this name.
+pub fn key(name: &str, nth: u32) -> u32 {
+    name.bytes().chain(nth.to_le_bytes()).fold(0x811c_9dc5, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
 /// Build a level from its text, replacing the one that was there.
 pub fn build(engine: &mut Engine, src: &str) -> Result<usize, String> {
     let scene = ron::parse(src)?;
@@ -55,8 +110,11 @@ pub fn build(engine: &mut Engine, src: &str) -> Result<usize, String> {
                 return Err(format!("entity {i} ({name}): unknown field `{k}`"));
             }
         }
-        if let Some(s) = e.get("shape") {
-            shape(s).ok_or_else(|| format!("entity {i} ({name}): can't read its shape"))?;
+        check(e).map_err(|m| format!("entity {i} ({name}): {m}"))?;
+    }
+    for key in ["clear_color", "spawn"] {
+        if scene.get(key).is_some_and(|v| floats::<3>(v).is_none()) {
+            return Err(format!("`{key}` needs three numbers"));
         }
     }
 
@@ -77,7 +135,10 @@ pub fn build(engine: &mut Engine, src: &str) -> Result<usize, String> {
     }
     engine.scene_placed = true;
 
+    let mut seen: std::collections::HashMap<&str, u32> = Default::default();
     for e in entities {
+        let name = e.get("name").and_then(Value::str).unwrap_or("");
+        let nth = seen.entry(name).and_modify(|n| *n += 1).or_insert(0);
         let d = std::f32::consts::PI / 180.0;
         let r = v3(e, "rot").unwrap_or_default() * d;
         let t = Transform {
@@ -95,7 +156,7 @@ pub fn build(engine: &mut Engine, src: &str) -> Result<usize, String> {
             _ => None,
         };
 
-        let id = engine.world.spawn((t, FromScene));
+        let id = engine.world.spawn((t, FromScene(key(name, *nth))));
         if let Some((kind_of, dims)) = e.get("shape").and_then(shape) {
             let dims = dims * t.scale;
             let (mesh, size, collider) = match kind_of {

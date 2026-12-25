@@ -1,6 +1,5 @@
 //! Odd experiments with known answers. Each prints what it measured, so a failure says how far off it was.
-//!   cargo test -p anvil torture -- --nocapture --include-ignored --test-threads=1
-//! The ones marked "known bug" fail today; take the mark off when fixing them.
+//!   cargo test -p anvil torture -- --nocapture --test-threads=1
 
 use crate::math::*;
 use crate::physics::*;
@@ -26,7 +25,6 @@ fn run(p: &mut Physics, seconds: f32) {
 
 /// A lift starts moving under a box that has gone to sleep on it.
 #[test]
-#[ignore = "known bug"]
 fn lift_carries_a_sleeping_box() {
     let mut left = Vec::new();
     for speed in [0.05, 0.3, 1.0] {
@@ -48,7 +46,6 @@ fn lift_carries_a_sleeping_box() {
 
 /// Shots that should miss a wall's edge by a clear margin, from straight on to shallow.
 #[test]
-#[ignore = "known bug"]
 fn near_misses_miss() {
     let mut bad = Vec::new();
     for speed in [5.0f32, 18.0, 40.0] {
@@ -113,7 +110,6 @@ fn crash_keeps_momentum() {
 
 /// In space, something drifting slowly should keep drifting.
 #[test]
-#[ignore = "known bug"]
 fn slow_drift_never_stops() {
     let mut p = space();
     let b = p.add(&cube(0.2).velocity(vec3(0.05, 0.0, 0.0)), Vec3::ZERO, Quat::IDENTITY, None);
@@ -144,7 +140,6 @@ fn far_from_home() {
 
 /// A heavy thing on light things.
 #[test]
-#[ignore = "known bug"]
 fn heavy_on_light() {
     let mut worst = 0.0f32;
     for ratio in [10.0, 50.0, 200.0, 1000.0] {
@@ -163,7 +158,6 @@ fn heavy_on_light() {
 
 /// One spin becoming "not a number" must not spread or last.
 #[test]
-#[ignore = "known bug"]
 fn poison_does_not_spread() {
     let mut broken = 0;
     for (what, ang, vel) in [("spin", f32::NAN, 0.0), ("speed", 0.0, f32::NAN), ("huge spin", 1e30, 0.0), ("huge speed", 0.0, 1e30)] {
@@ -281,7 +275,6 @@ fn repeatable_and_steady_under_jitter() {
 
 /// A diagonal railing cutting a beam's corner. Its axis passes 3.5 cm from the corner, so they overlap by about 6.5 cm.
 #[test]
-#[ignore = "known bug"]
 fn railing_hits_the_corner() {
     let rail = Shape::Capsule { half: 2.0, radius: 0.1 };
     let beam = Shape::cuboid(vec3(2.0, 0.2, 0.2));
@@ -294,7 +287,6 @@ fn railing_hits_the_corner() {
 
 /// The same thing in play: a long pole dropped across the end of a beam.
 #[test]
-#[ignore = "known bug"]
 fn pole_dropped_on_a_beam_end() {
     let mut bad = 0;
     for i in 0..20 {
@@ -325,7 +317,6 @@ fn pole_dropped_on_a_beam_end() {
 }
 
 #[test]
-#[ignore = "known bug"]
 fn wall_teleported_into_a_sleeper() {
     let mut p = floor();
     let b = p.add(&cube(0.2), vec3(0.0, 0.1, 0.0), Quat::IDENTITY, None);
@@ -391,4 +382,66 @@ fn laser_grazes_a_capsule() {
         bad += !got.is_some_and(|g| (g - want).abs() < 0.005) as u32;
     }
     assert_eq!(bad, 0);
+}
+
+/// Shots at a box from everywhere, against an exact answer: each must bounce if it should hit and fly on if it shouldn't.
+#[test]
+fn every_shot_hits_or_misses_rightly() {
+    let mut seed = 5u32;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0
+    };
+    let half = vec3(0.4, 0.3, 0.05);
+    let (mut hits, mut wrong) = (0, [0, 0]);
+    for i in 0..4000 {
+        let speed = [3.0, 18.0, 60.0][i % 3];
+        let from = vec3(rnd(), rnd(), rnd()).normalize() * 2.0;
+        let dir = (vec3(rnd(), rnd(), rnd() * 0.3) * 0.6 - from).normalize();
+        // The closest the ball's centre comes to the box, finely stepped.
+        let near = (0..4000).map(|k| from + dir * (k as f32 * 0.001)).map(|p| (p - p.max(-half).min(half)).len()).fold(f32::MAX, f32::min);
+        // Too close to call: anything within 5 mm is treated as touching.
+        if (near - 0.03).abs() < 0.006 {
+            continue;
+        }
+        let mut p = space();
+        p.add(&Body::fixed(Shape::cuboid(half * 2.0)), Vec3::ZERO, Quat::IDENTITY, None);
+        let b = p.add(&Body::dynamic(Shape::Sphere(0.03)).velocity(dir * speed), from, Quat::IDENTITY, None);
+        run(&mut p, 4.0 / speed);
+        let turned = p.body(b).vel.distance(dir * speed) > speed * 0.01;
+        hits += (near < 0.03) as u32;
+        if turned != (near < 0.03) {
+            wrong[turned as usize] += 1;
+            println!("  {speed} m/s, should come within {near:.4}, from {from:?} along {dir:?}");
+        }
+    }
+    println!("{hits} should hit; {} went through, {} bounced off nothing", wrong[0], wrong[1]);
+    assert_eq!(wrong, [0, 0]);
+}
+/// Two spinning planks thrown at each other may tumble past, but never through one another.
+#[test]
+fn planks_meet_in_mid_air() {
+    let mut deepest = Vec::new();
+    for i in 0..200 {
+        let f = i as f32;
+        let mut p = space();
+        let mut plank = Body::dynamic(Shape::cuboid(vec3(0.6, 0.6, 0.03))).mass(1.0);
+        plank.angular = vec3(0.0, 0.0, (f * 1.3).sin() * 15.0);
+        let a = p.add(&plank.clone().velocity(vec3(0.0, 0.0, -15.0)), vec3(0.0, 0.0, 1.0 + f * 0.001), Quat::rot_x((f * 0.7).sin() * 0.3), None);
+        let b = p.add(&plank.velocity(vec3(0.0, 0.0, 15.0)), vec3(0.1, 0.0, -1.0), Quat::rot_y((f * 1.9).sin() * 0.3), None);
+        let mut worst = 0.0f32;
+        for _ in 0..20 {
+            p.step(DT);
+            let pose = |id| Pose { p: p.body(id).pos, r: Mat3::from_quat(p.body(id).rot) };
+            let m = collide(&p.body(a).shape, &pose(a), &p.body(b).shape, &pose(b), 0.0);
+            worst = worst.min(m.map_or(0.0, |m| m.gap()));
+        }
+        deepest.push(-worst * 1000.0);
+    }
+    deepest.sort_by(f32::total_cmp);
+    println!("planks overlap by {:.1} mm typically, {:.1} at worst", deepest[100], deepest[199]);
+    // Contact is worked out once a step, and in that step these can turn by a third of a radian: brief overlap is the price.
+    assert!(deepest[100] < 20.0);
 }

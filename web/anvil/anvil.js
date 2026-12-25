@@ -170,10 +170,16 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
     return { program, view: gl.getUniformLocation(program, 'uView') }; // uShadow defaults to texture unit 0
   }
 
+  // Answers can come back in another order than they were asked for: an older one never replaces a newer one.
+  let asked = 0;
+  const arrived = new Map();
+  const isLatest = (what, turn) => (arrived.get(what) ?? 0) < turn && !!arrived.set(what, turn);
   async function fetchFile(path) {
+    const turn = ++asked;
     const res = await fetch(assets + path, { cache: 'no-store' });
     if (!res.ok) throw new Error(`${path}: ${res.status}`);
-    files.set(path, new Uint8Array(await res.arrayBuffer()));
+    const data = new Uint8Array(await res.arrayBuffer());
+    if (isLatest('file ' + path, turn)) files.set(path, data);
   }
 
   // ---- sound ----------------------------------------------------------------------------------------------------
@@ -270,12 +276,23 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
   // ---- frames ---------------------------------------------------------------------------------------------------
   const meter = createMeter();
   let ready = false;
+  // A crash in the game mustn't take the page or the VR session with it: stop calling it and wait for a fixed build.
+  function crashed(e) {
+    game.dead = true;
+    console.error('anvil: the game crashed', e);
+    status(`The game crashed (${e.message ?? e}). Fix it and save, or reload.`);
+    report(`game crashed: ${e}`);
+  }
+  function giveAsset(path) {
+    if (game.dead) return;
+    try { game.asset(path, files.get(path)); } catch (e) { crashed(e); }
+  }
   function runFrame(now) {
+    if (game.dead) return;
     game.block().set(state.knobs, 4);
     const t0 = performance.now();
     meter.gpuBegin();
-    game.frame(now / 1000);
-    meter.gpuEnd();
+    try { game.frame(now / 1000); } catch (e) { crashed(e); } finally { meter.gpuEnd(); }
     const ms = performance.now() - t0;
     state.perf.frames++; state.perf.engineMs += ms;
     meter.add(t0, ms);
@@ -433,6 +450,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
     };
   }
 
+  const grips = [];
   function xrFrame(time, frame) {
     const session = frame.session;
     if (session !== state.session) return;
@@ -455,8 +473,11 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
       const side = ['left', 'right'].indexOf(src.handedness);
       if (side < 0) continue;
       const aim = frame.getPose(src.targetRaySpace, xr.space);
-      const grip = (src.gripSpace && frame.getPose(src.gripSpace, xr.space)) ?? aim;
       if (!aim) continue;
+      // If only the grip is lost, the hand stays put for a moment: the aim pose is somewhere else entirely.
+      const found = src.gripSpace && frame.getPose(src.gripSpace, xr.space);
+      if (found) grips[side] = { pose: found, time };
+      const grip = found || (src.gripSpace && time - grips[side]?.time < 200 ? grips[side].pose : aim);
       const o = HANDS + side * 32;
       d[o] = 1;
       put(o + 1, grip.transform);
@@ -550,10 +571,12 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
   // The new build is downloaded and compiled while the old one keeps running. The switch itself happens between two
   // frames: carry the state over, start the new build with cached shaders and assets, and carry on.
   async function swapCode(url) {
-    const next = await loadGame(url);
+    const turn = ++asked, next = await loadGame(url);
+    if (!isLatest('code', turn)) return next.dispose();
     const t0 = performance.now(), old = game;
     try {
-      next.init(old.save());
+      // What a crashed game remembers may be what crashed it.
+      next.init(old.dead ? undefined : old.save());
     } catch (e) {
       next.dispose();
       console.error('anvil: the new build failed to start, keeping the old one', e);
@@ -569,7 +592,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
   if (dev) {
     const events = new EventSource('/__forge/events');
     const on = (name, f) => events.addEventListener(name, (e) => f(JSON.parse(e.data)));
-    on('asset', async ({ path }) => { await fetchFile(path); game.asset(path, files.get(path)); });
+    on('asset', async ({ path }) => { await fetchFile(path); giveAsset(path); });
     on('building', () => status('Building…'));
     on('build-error', ({ message }) => { console.error(message); status(message); });
     on('code', ({ url }) => swapCode(url).catch((e) => status(String(e))));

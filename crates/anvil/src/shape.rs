@@ -255,6 +255,10 @@ impl Manifold {
         m.points[0] = Contact { pos, sep };
         m
     }
+    /// The smallest gap.
+    pub fn gap(&self) -> f32 {
+        self.points[..self.count].iter().fold(f32::MAX, |m, p| m.min(p.sep))
+    }
     fn flipped(mut self) -> Manifold {
         self.normal = -self.normal;
         self
@@ -325,7 +329,8 @@ fn closest_segments((p1, q1): (Vec3, Vec3), (p2, q2): (Vec3, Vec3)) -> (Vec3, Ve
     (p1 + d1 * s, p2 + d2 * t)
 }
 
-/// Sphere or capsule against a hull, by probing with spheres along the capsule.
+/// Sphere or capsule against a hull: a sphere at the deepest spot along the capsule, and at both ends of the stretch
+/// that lies over the face it rests on.
 fn round_hull(a: &Shape, pa: &Pose, hull: &Shape, ph: &Pose, margin: f32) -> Option<Manifold> {
     let ((s0, s1), r) = segment(a, pa);
     let mut m = Manifold::default();
@@ -347,12 +352,55 @@ fn round_hull(a: &Shape, pa: &Pose, hull: &Shape, ph: &Pose, margin: f32) -> Opt
         m.points[m.count] = Contact { pos: c + n * (r + sep * 0.5), sep };
         m.count += 1;
     };
-    add(s0);
-    if s0 != s1 {
-        add(s1);
-        let t = ((ph.p - s0).dot(s1 - s0) / (s1 - s0).len2()).clamp(0.0, 1.0);
-        if t > 0.05 && t < 0.95 {
-            add(s0.lerp(s1, t));
+    let (Shape::Hull(h), true) = (hull, s0 != s1) else {
+        add(s0);
+        return (m.count > 0).then_some(m);
+    };
+    let (l0, dir) = (ph.to_local(s0), ph.to_local(s1) - ph.to_local(s0));
+    let long = dir.len();
+    // Distance to a convex solid has a single dip along a line, so its slope says which way the deepest spot lies.
+    let slope = |t: f32| hull.distance(l0 + dir * t).1.dot(dir) / long;
+    let deepest = if slope(0.0) >= -1e-3 {
+        0.0
+    } else if slope(1.0) <= 1e-3 {
+        1.0
+    } else {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            let s = slope(mid);
+            if s.abs() < 1e-3 {
+                (lo, hi) = (mid, mid);
+                break;
+            }
+            if s < 0.0 { lo = mid } else { hi = mid }
+        }
+        (lo + hi) * 0.5
+    };
+    add(s0.lerp(s1, deepest));
+    // Two more spots keep it from rocking.
+    let n = hull.distance(l0 + dir * deepest).1;
+    let face = h.faces.iter().max_by(|x, y| x.n.dot(n).total_cmp(&y.n.dot(n)));
+    let (mut from, mut to) = (0.0f32, 1.0f32);
+    if let Some(f) = face.filter(|f| f.n.dot(n) > 0.95) {
+        for i in 0..f.loop_.len() {
+            let v = h.verts[f.loop_[i] as usize];
+            let out = (h.verts[f.loop_[(i + 1) % f.loop_.len()] as usize] - v).cross(f.n);
+            let (start, change) = (out.dot(l0 - v), out.dot(dir));
+            if change > 1e-9 {
+                to = to.min(-start / change);
+            } else if change < -1e-9 {
+                from = from.max(-start / change);
+            } else if start > 0.0 {
+                to = -1.0;
+            }
+        }
+    }
+    if from <= to {
+        for t in [from, to] {
+            if (t - deepest).abs() * long > 0.005 {
+                add(s0.lerp(s1, t));
+            }
         }
     }
     (m.count > 0).then_some(m)
