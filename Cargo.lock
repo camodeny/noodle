@@ -218,6 +218,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil_gallery"
+version = "0.1.0"
+dependencies = [
+ "anvil",
+]
+
+[[package]]
 name = "anvil_sandbox"
 version = "0.1.0"
 dependencies = [

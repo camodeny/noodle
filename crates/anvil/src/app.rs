@@ -1,6 +1,7 @@
 //! The engine object games work with, the frame loop, and what the browser runtime calls.
 
 pub use crate::ecs::{Entity, World};
+use crate::assets::Assets;
 use crate::host;
 use crate::input::*;
 use crate::interact::*;
@@ -59,6 +60,8 @@ pub struct Engine {
     pub render: Renderer,
     pub input: Input,
     pub particles: Particles,
+    /// Files the game asked for.
+    pub assets: Assets,
     /// Four numbers the page can set (`forge.state.knobs`), for tools and tests.
     pub knobs: [f32; 4],
     /// What happened this frame.
@@ -85,6 +88,7 @@ impl Engine {
             render: Renderer::default(),
             input: Input::default(),
             particles: Particles::default(),
+            assets: Assets::default(),
             knobs: [0.0; 4],
             events: Vec::new(),
             time: 0.0,
@@ -109,6 +113,10 @@ impl Engine {
         self.scene = Some(path.to_string());
         host::request_asset(path.as_ptr(), path.len());
     }
+    /// Is everything asked for here: files, levels and textures?
+    pub fn loaded(&self) -> bool {
+        self.assets.loaded() && host::waiting() == 0
+    }
     fn asset(&mut self, path: &str, data: &[u8]) {
         if self.scene.as_deref() == Some(path) {
             match scene::build(self, &String::from_utf8_lossy(data)) {
@@ -118,6 +126,8 @@ impl Engine {
             if let Some(r) = self.restore.take() {
                 self.apply_snapshot(&r);
             }
+        } else if !self.render.painter.source_arrived(path, data) {
+            self.assets.deliver(path, data);
         }
     }
     /// Give an entity a physics body at its current transform.
@@ -292,6 +302,8 @@ impl Runtime {
             h.track(now, &rig);
         }
         e.events.clear();
+        e.assets.next_frame();
+        e.render.time = now;
         e.interact();
         self.game.update(e);
         let t0 = host::now();

@@ -7,15 +7,28 @@
 //! - Lighting, tone mapping and gamma all happen in the one shader: there is no post-processing pass, which on a
 //!   Quest would mean writing the whole image out to memory and reading it back.
 //! - The shadow map is only redrawn when something that casts a shadow has moved.
+//!
+//! Two kinds of things are drawn: a [`Model`] is lit like the real thing, and a [`Painted`] thing (paint.rs) is
+//! artwork with a look of its own. They share the picture, the depth and the shadows.
 
 use crate::ecs::World;
 use crate::host;
 use crate::math::*;
+pub use crate::look::*;
 use crate::mesh::*;
+pub use crate::paint::SwarmCopy;
+use crate::paint::{Painter, Pass, ShadowArea};
 use crate::particles::Sprite;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshId(u32);
+impl MeshId {
+    /// Stands for a mesh that will be filled in later.
+    pub const NONE: MeshId = MeshId(u32::MAX);
+    pub(crate) fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// Surface look. Colours are linear; use [`Material::rgb`] for the usual sRGB values.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +105,26 @@ impl Default for Environment {
     }
 }
 
+/// How the sun's shadows are drawn. They cover a square around the player.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadows {
+    /// Texels along a side of the shadow map.
+    pub size: u32,
+    /// Metres from the middle to the edge. The same texels spread over more ground are blurrier.
+    pub half: f32,
+    /// Metres along the sun's rays, half of them up-sun of the player.
+    pub depth: f32,
+    /// How far off a surface its shade is looked up, so it doesn't fall on itself.
+    pub nudge: f32,
+    /// How many times a second to redraw when something that casts a shadow sways.
+    pub sway_rate: f32,
+}
+impl Default for Shadows {
+    fn default() -> Self {
+        Shadows { size: 1024, half: 9.0, depth: 50.0, nudge: 0.02, sway_rate: 30.0 }
+    }
+}
+
 /// One eye.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct View {
@@ -105,6 +138,16 @@ struct Slice {
     first: u32,
     count: u32,
     radius: f32,
+}
+impl Slice {
+    fn copy_out(&self, data: &Mesh) -> Mesh {
+        let indices = &data.indices[self.first as usize..(self.first + self.count) as usize];
+        let (lo, hi) = indices.iter().fold((u32::MAX, 0), |(l, h), i| (l.min(*i), h.max(*i)));
+        if indices.is_empty() {
+            return Mesh::default();
+        }
+        Mesh { vertices: data.vertices[lo as usize..=hi as usize].to_vec(), indices: indices.iter().map(|i| i - lo).collect(), ..Default::default() }
+    }
 }
 
 /// 60 bytes.
@@ -161,6 +204,20 @@ struct FrameUniforms {
     ground: [f32; 4],
     light_pos: [[f32; 4]; 4],
     light_color: [[f32; 4]; 4],
+    shadow_scale: [f32; 4],
+    clock: [f32; 4],
+    paint: [[f32; 4]; 9],
+}
+
+/// One piece of a drawn line: 36 bytes.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Stroke {
+    from: Vec3,
+    width: f32,
+    to: Vec3,
+    unused: f32,
+    color: [u8; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -175,10 +232,21 @@ struct Programs {
     mesh: u32,
     sky: u32,
     particle: u32,
+    line: u32,
+}
+impl Programs {
+    fn new(multiview: bool) -> Programs {
+        Programs {
+            mesh: program(include_str!("shaders/mesh.vert"), include_str!("shaders/mesh.frag"), multiview),
+            sky: program(include_str!("shaders/sky.vert"), include_str!("shaders/sky.frag"), multiview),
+            particle: program(include_str!("shaders/particle.vert"), include_str!("shaders/particle.frag"), multiview),
+            line: program(include_str!("shaders/line.vert"), include_str!("shaders/line.frag"), multiview),
+        }
+    }
 }
 
 #[derive(Default)]
-struct Culler {
+pub(crate) struct Culler {
     planes: [[(Vec3, f32); 5]; 2],
     views: usize,
 }
@@ -202,13 +270,21 @@ impl Culler {
     fn sees(&self, p: Vec3, r: f32) -> bool {
         self.planes[..self.views].iter().any(|v| v.iter().all(|(n, d)| n.dot(p) + d > -r))
     }
+    /// Could either eye see this box? `half`: from its centre to three of its faces.
+    pub fn sees_box(&self, p: Vec3, half: [Vec3; 3]) -> bool {
+        let reach = |n: Vec3| half.iter().map(|h| n.dot(*h).abs()).sum::<f32>();
+        self.planes[..self.views].iter().any(|v| v.iter().all(|(n, d)| n.dot(p) + d > -reach(*n)))
+    }
 }
 
-const SHADOW_SIZE: u32 = 1024;
-const SHADOW_HALF: f32 = 9.0;
 
 pub struct Renderer {
     pub env: Environment,
+    /// The daylight, fog and wind of painted things.
+    pub paint_sky: PaintSky,
+    /// A look that paints the sky instead of `env`'s gradient. See [`SkyDome`](crate::scenery::SkyDome).
+    pub dome: Option<LookId>,
+    pub shadows: Shadows,
     pub stats: RenderStats,
     pub cube: MeshId,
     pub sphere: MeshId,
@@ -237,12 +313,17 @@ pub struct Renderer {
     stream_size: [usize; 3],
     frame: usize,
     shadow_map: u32,
+    shadow_map_size: u32,
     shadow_program: u32,
     stereo: Option<Programs>,
     mono: Option<Programs>,
+    strokes: Vec<Stroke>,
+    pub(crate) painter: Painter,
+    spare_meshes: Vec<MeshId>,
+    pub(crate) time: f64,
 }
 
-const COMMON: &str = include_str!("shaders/common.glsl");
+pub(crate) const COMMON: &str = include_str!("shaders/common.glsl");
 
 fn program(vs: &str, fs: &str, multiview: bool) -> u32 {
     let ext = if multiview { "#extension GL_OVR_multiview2 : require\n" } else { "" };
@@ -252,11 +333,11 @@ fn program(vs: &str, fs: &str, multiview: bool) -> u32 {
         "uniform int uView;\n#define VIEW uView\n"
     };
     let v = format!("#version 300 es\n{ext}precision highp float;\n{view}{COMMON}{vs}");
-    let f = format!("#version 300 es\n{ext}precision mediump float;\n#define SHADOW_SIZE {SHADOW_SIZE}.0\n{COMMON}{fs}");
+    let f = format!("#version 300 es\n{ext}precision mediump float;\n{COMMON}{fs}");
     host::program(v.as_ptr(), v.len(), f.as_ptr(), f.len())
 }
 
-fn hash_bytes(mut h: u64, b: &[u8]) -> u64 {
+pub(crate) fn hash_bytes(mut h: u64, b: &[u8]) -> u64 {
     for c in b.chunks(8) {
         let mut w = [0; 8];
         w[..c.len()].copy_from_slice(c);
@@ -288,6 +369,9 @@ impl Default for Renderer {
         host::bind_vao(0);
         let mut r = Renderer {
             env: Environment::default(),
+            paint_sky: PaintSky::default(),
+            dome: None,
+            shadows: Shadows::default(),
             stats: RenderStats::default(),
             cube: MeshId(0),
             sphere: MeshId(0),
@@ -313,14 +397,20 @@ impl Default for Renderer {
             streams,
             stream_size: [0; 3],
             frame: 0,
-            shadow_map: host::create_shadow_map(SHADOW_SIZE),
+            shadow_map: host::create_shadow_map(Shadows::default().size),
+            shadow_map_size: Shadows::default().size,
             shadow_program: {
                 let v = format!("#version 300 es\nprecision highp float;\n{COMMON}{}", include_str!("shaders/shadow.vert"));
                 let f = "#version 300 es\nprecision mediump float;\nvoid main() {}\n";
                 host::program(v.as_ptr(), v.len(), f.as_ptr(), f.len())
             },
-            stereo: None,
+            // Compiled in the background, so putting the headset on doesn't have to wait for it.
+            stereo: (host::can_multiview() != 0).then(|| Programs::new(true)),
             mono: None,
+            strokes: Vec::new(),
+            painter: Painter::default(),
+            spare_meshes: Vec::new(),
+            time: 0.0,
         };
         r.cube = r.add_mesh(&Mesh::unit_box());
         r.sphere = r.add_mesh(&Mesh::unit_sphere(16));
@@ -339,6 +429,20 @@ impl Renderer {
         self.meshes.push(slice);
         self.dirty = true;
         MeshId(self.meshes.len() as u32 - 1)
+    }
+    /// A number for a mesh that isn't in the shared buffers.
+    pub(crate) fn reserve_mesh(&mut self) -> MeshId {
+        self.spare_meshes.pop().unwrap_or_else(|| {
+            self.meshes.push(Slice { first: 0, count: 0, radius: 0.0 });
+            MeshId(self.meshes.len() as u32 - 1)
+        })
+    }
+    pub(crate) fn release_mesh(&mut self, id: MeshId) {
+        self.spare_meshes.push(id);
+    }
+    /// The clock shaders see as `now()`, for telling them when something happened. It starts over every hour.
+    pub fn clock(&self) -> f32 {
+        (self.time % 3600.0) as f32
     }
     fn append(&mut self, m: &Mesh) -> Slice {
         let base = self.data.vertices.len() as u32;
@@ -415,6 +519,22 @@ impl Renderer {
         self.draw(self.cube, &Transform::segment(a, b, width), m);
     }
 
+    /// A line through these points for this frame only, facing the eye. Screen colour and alpha.
+    pub fn stroke(&mut self, points: &[Vec3], width: f32, color: [f32; 4]) {
+        let color = pack_shade(vec3(color[0], color[1], color[2]), color[3]);
+        self.strokes.extend(points.windows(2).map(|p| Stroke { from: p[0], width, to: p[1], unused: 0.0, color }));
+    }
+    /// A circle around `at`, in its XY plane.
+    pub fn stroke_circle(&mut self, at: &Transform, radius: f32, width: f32, color: [f32; 4]) {
+        let points: Vec<Vec3> = (0..=48)
+            .map(|i| {
+                let (s, c) = (i as f32 / 48.0 * std::f32::consts::TAU).sin_cos();
+                at.point(vec3(c * radius, s * radius, 0.0))
+            })
+            .collect();
+        self.stroke(&points, width, color);
+    }
+
     /// Turn (mesh, instance) pairs into one batch per mesh, appended to `staging`.
     fn group(meshes: &[Slice], items: &[(u32, Instance)], staging: &mut Vec<Instance>, out: &mut Vec<Batch>) {
         let mut next = vec![0u32; meshes.len() + 1];
@@ -456,16 +576,17 @@ impl Renderer {
             let ray = |x: f32, y: f32| v.rot * vec3((x + p[8]) / p[0], (y + p[9]) / p[5], -1.0);
             let c = ray(-1.0, -1.0);
             for (k, d) in [c, ray(1.0, -1.0) - c, ray(-1.0, 1.0) - c].into_iter().enumerate() {
-                u.sky_ray[i * 3 + k] = [d.x, d.y, d.z, 0.0];
+                u.sky_ray[i * 3 + k] = [d.x, d.y, d.z, [0.0, p[0], p[5]][k]];
             }
         }
         let env = &self.env;
         let sun_rot = Quat::from_to(Vec3::Z, env.sun_dir);
         // Move the shadow area in whole texels, or its edges shimmer as you walk.
-        let texel = SHADOW_HALF * 2.0 / SHADOW_SIZE as f32 * 32.0;
+        let sh = self.shadows;
+        let texel = sh.half * 2.0 / sh.size as f32 * 32.0;
         let l = sun_rot.conj() * focus;
         let center = sun_rot * vec3((l.x / texel).round() * texel, (l.y / texel).round() * texel, (l.z / texel).round() * texel);
-        u.sun_proj = Mat4::ortho(SHADOW_HALF, 0.1, 50.0) * Mat4::view(center + env.sun_dir * 25.0, sun_rot);
+        u.sun_proj = Mat4::ortho(sh.half, 0.1, sh.depth) * Mat4::view(center + env.sun_dir * (sh.depth * 0.5), sun_rot);
         let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
         u.sun_dir = v4(env.sun_dir, if env.shadows { 1.0 } else { 0.0 });
         u.sun_color = v4(env.sun_color, 0.0);
@@ -479,6 +600,21 @@ impl Renderer {
             u.light_color[i] = v4(l.color, 0.0);
         }
 
+        u.shadow_scale = [1.0 / sh.size as f32, sh.nudge, 0.0, 0.0];
+        let ps = &self.paint_sky;
+        u.clock = [self.clock(), ps.wind, host::view_width(), host::view_height()];
+        u.paint = [
+            v4(ps.sky, 0.0),
+            v4(ps.ground, 0.0),
+            v4(ps.sun, ps.shade),
+            v4(ps.cool, ps.haze_density),
+            v4(ps.warm, 0.0),
+            v4(ps.rim, 0.0),
+            v4(ps.haze, ps.haze_strength),
+            [ps.haze_start, ps.fog_near, ps.fog_far, 0.0],
+            v4(ps.fog, ps.fog_strength),
+        ];
+
         // ---- gather
         let cull = Culler::new(&vp[..views.len()]);
         self.visible.clear();
@@ -486,12 +622,8 @@ impl Renderer {
         self.staging.clear();
         self.batches.clear();
         self.shadow_batches.clear();
-        let in_shadow = |p: Vec3, r: f32| {
-            let d = p - center;
-            // Things up-sun of the area can still throw a shadow into it.
-            let along = d.dot(env.sun_dir);
-            (d - env.sun_dir * along).len2() < (SHADOW_HALF * 1.45 + r).powi(2) && along > -25.0 - r && along < 25.0 + r
-        };
+        let area = ShadowArea { center, sun: env.sun_dir, half: sh.half, depth: sh.depth };
+        let in_shadow = |p: Vec3, r: f32| area.touches(p, r);
         for (_, (t, m)) in world.query::<(&Transform, &Model)>() {
             if m.fixed {
                 continue;
@@ -531,13 +663,23 @@ impl Renderer {
             }
         }
         Self::group(&self.meshes, &self.visible, &mut self.staging, &mut self.batches);
-        let mut key = hash_bytes(1, host::bytes(&[u.sun_proj]));
+        let (data, slices) = (&self.data, &self.meshes);
+        let shared = |id: MeshId| slices[id.index()].copy_out(data);
+        let step = (self.time * sh.sway_rate as f64) as u32;
+        let painted = self.painter.gather(world, &shared, &cull, env.shadows.then_some(&area), focus, ps.wind, step);
+        let mut key = hash_bytes(painted ^ 1, host::bytes(&[u.sun_proj]));
         for (m, i) in &self.casters {
             key = hash_bytes(key ^ *m as u64, host::bytes(&i.rows));
         }
-        let shadow_dirty = env.shadows && (key != self.shadow_key || self.dirty);
+        let resized = self.shadow_map_size != sh.size;
+        if resized {
+            host::delete(self.shadow_map);
+            (self.shadow_map, self.shadow_map_size) = (host::create_shadow_map(sh.size), sh.size);
+        }
+        let shadow_dirty = env.shadows && (key != self.shadow_key || self.dirty || resized);
         self.shadow_key = key;
         if shadow_dirty {
+            self.painter.build(true);
             Self::group(&self.meshes, &self.casters, &mut self.staging, &mut self.shadow_batches);
         }
 
@@ -552,15 +694,18 @@ impl Renderer {
             host::buffer_data(host::ELEMENT_ARRAY_BUFFER, i.as_ptr(), i.len(), host::STATIC_DRAW);
         }
         let (vao, stream) = self.streams[self.frame];
-        let (inst, dots) = (host::bytes(&self.staging), host::bytes(sprites));
-        let total = inst.len() + dots.len();
+        let (inst, strokes, dots) = (host::bytes(&self.staging), host::bytes(&self.strokes), host::bytes(sprites));
+        let dots_at = inst.len() + strokes.len();
+        let total = dots_at + dots.len();
         host::bind_buffer(host::ARRAY_BUFFER, stream);
         if self.stream_size[self.frame] < total {
             self.stream_size[self.frame] = total.next_power_of_two().max(16384);
             host::buffer_size(host::ARRAY_BUFFER, self.stream_size[self.frame], host::DYNAMIC_DRAW);
         }
         host::buffer_sub_data(host::ARRAY_BUFFER, 0, inst.as_ptr(), inst.len());
-        host::buffer_sub_data(host::ARRAY_BUFFER, inst.len(), dots.as_ptr(), dots.len());
+        host::buffer_sub_data(host::ARRAY_BUFFER, inst.len(), strokes.as_ptr(), strokes.len());
+        host::buffer_sub_data(host::ARRAY_BUFFER, dots_at, dots.as_ptr(), dots.len());
+        self.painter.send_uniforms();
         let ub = [u];
         let ub = host::bytes(&ub);
         host::bind_buffer(host::UNIFORM_BUFFER, self.ubo);
@@ -569,51 +714,70 @@ impl Renderer {
         host::bind_vao(vao);
 
         // ---- shadow map
+        host::bind_texture(0, self.shadow_map);
         if shadow_dirty {
-            host::begin_shadow(self.shadow_map, SHADOW_SIZE);
+            host::begin_shadow(self.shadow_map, sh.size);
             host::use_program(self.shadow_program);
             Self::submit(&self.shadow_batches, true, &mut self.stats);
+            if !self.painter.draw(Pass::Shadow, false, &mut self.stats) {
+                self.shadow_key = 0; // not all there yet: draw it again next frame
+            }
             host::end_shadow(self.shadow_map);
             self.stats.shadow_redrawn = true;
         }
 
         // ---- the picture
         let slot = if multiview { &mut self.stereo } else { &mut self.mono };
-        let p = slot.get_or_insert_with(|| Programs {
-            mesh: program(include_str!("shaders/mesh.vert"), include_str!("shaders/mesh.frag"), multiview),
-            sky: program(include_str!("shaders/sky.vert"), include_str!("shaders/sky.frag"), multiview),
-            particle: program(include_str!("shaders/particle.vert"), include_str!("shaders/particle.frag"), multiview),
-        });
+        let p = slot.get_or_insert_with(|| Programs::new(multiview));
+        let pass = if multiview { Pass::BothEyes } else { Pass::OneEye };
+        let quad = self.meshes[self.quad.index()];
+        let strip = |stats: &mut RenderStats, n: usize| {
+            host::draw(quad.count, host::UNSIGNED_INT, quad.first as usize * 4, n as u32);
+            stats.draws += 1;
+        };
         for view in 0..if multiview { 1 } else { views.len() as i32 } {
             host::begin_main(view);
-            host::use_program(p.mesh);
-            if !multiview {
-                host::set_view(p.mesh, view);
+            host::state(host::SOLID);
+            if !self.batches.is_empty() {
+                host::bind_vao(vao);
+                host::use_program(p.mesh);
+                Self::submit(&self.batches, false, &mut self.stats);
             }
-            Self::submit(&self.batches, false, &mut self.stats);
+            self.painter.draw(pass, false, &mut self.stats);
             // Sky last: it only fills pixels nothing else covered.
-            host::state(1);
-            host::use_program(p.sky);
-            if !multiview {
-                host::set_view(p.sky, view);
+            if self.dome.is_none_or(|d| !self.painter.draw_dome(d, pass)) {
+                host::state(host::AT_FAR_PLANE | host::KEEP_DEPTH);
+                host::use_program(p.sky);
+                host::bind_vao(vao);
+                host::draw_fullscreen();
             }
-            host::draw_fullscreen();
             self.stats.draws += 1;
-            if !sprites.is_empty() {
-                // See-through things go last. One draw for all of them, glowing and smoky alike.
-                host::state(2);
-                host::use_program(p.particle);
-                if !multiview {
-                    host::set_view(p.particle, view);
-                }
-                let (stride, quad) = (std::mem::size_of::<Sprite>() as u32, self.meshes[self.quad.0 as usize]);
-                host::attrib(3, 4, host::FLOAT, 0, stride, inst.len(), 1);
-                host::attrib(6, 4, host::UNSIGNED_BYTE, 1, stride, inst.len() + 16, 1);
-                host::draw(quad.count, quad.first as usize * 4, sprites.len() as u32);
-                self.stats.draws += 1;
+            // See-through things go last.
+            self.painter.draw(pass, true, &mut self.stats);
+            if self.strokes.is_empty() && sprites.is_empty() {
+                continue;
             }
-            host::state(0);
+            host::state(host::PREMULTIPLIED | host::KEEP_DEPTH);
+            host::bind_vao(vao);
+            if !self.strokes.is_empty() {
+                host::use_program(p.line);
+                let (stride, at) = (std::mem::size_of::<Stroke>() as u32, inst.len());
+                host::attrib(3, 4, host::FLOAT, 0, stride, at, 1);
+                host::attrib(4, 4, host::FLOAT, 0, stride, at + 16, 1);
+                host::attrib(6, 4, host::UNSIGNED_BYTE, 1, stride, at + 32, 1);
+                strip(&mut self.stats, self.strokes.len());
+            }
+            if !sprites.is_empty() {
+                // One draw for all of them, glowing and smoky alike.
+                host::use_program(p.particle);
+                let stride = std::mem::size_of::<Sprite>() as u32;
+                host::attrib(3, 4, host::FLOAT, 0, stride, dots_at, 1);
+                host::attrib(6, 4, host::UNSIGNED_BYTE, 1, stride, dots_at + 16, 1);
+                strip(&mut self.stats, sprites.len());
+            }
         }
+        host::state(host::SOLID);
+        self.strokes.clear();
         host::bind_vao(0);
     }
 
@@ -628,7 +792,7 @@ impl Renderer {
                     host::attrib(6 + k, 4, host::UNSIGNED_BYTE, 1, INSTANCE_SIZE, at + 48 + k as usize * 4, 1);
                 }
             }
-            host::draw(b.slice.count, b.slice.first as usize * 4, b.instances);
+            host::draw(b.slice.count, host::UNSIGNED_INT, b.slice.first as usize * 4, b.instances);
             stats.draws += 1;
             stats.instances += b.instances;
             stats.triangles += b.slice.count / 3 * b.instances;
