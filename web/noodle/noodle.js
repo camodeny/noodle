@@ -653,7 +653,8 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       // Tracked hands have no grip button; pinching both uses and grabs.
       d[o + 16] = src.hand ? b(0) : b(1);
       d[o + 17] = g.axes[2] ?? 0; d[o + 18] = -(g.axes[3] ?? 0);
-      for (const [k, i] of [[19, 3], [20, 4], [21, 5], [22, 6]]) d[o + k] = g.buttons[i]?.pressed ? 1 : 0;
+      // Button 6 is the thumb's resting place, not a button. Menu comes after it, or at 12 in some Quest browsers.
+      for (const [k, i] of [[19, 3], [20, 4], [21, 5], [22, 7], [22, 12]]) d[o + k] ||= g.buttons[i]?.pressed ? 1 : 0;
     }
     xr.begin(pose);
     d[3] = target.multiview ? 1 : 0;
