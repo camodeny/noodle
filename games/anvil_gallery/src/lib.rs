@@ -187,8 +187,8 @@ impl Gallery {
             let (lo, hi) = mesh.extent();
             let s = 1.5 / (hi - lo).max_element();
             let id = engine.render.add_painted(mesh);
-            for (z, look) in [(-5.0f32, self.toon), (-9.0, self.lit), (-14.0, self.unlit)] {
-                let x = (i as f32 - 2.5) * 2.0 * (z / -7.0).max(1.0);
+            for (z, aside, look) in [(-5.0f32, 0.0, self.toon), (-9.0, 1.0, self.lit), (-14.0, 0.5, self.unlit)] {
+                let x = (i as f32 * 2.0 - 5.0 + aside) * (z / -7.0).max(1.0);
                 let t = Transform { pos: vec3(x, -lo.y * s, z), rot: Quat::rot_y(0.4), scale: Vec3::splat(s) };
                 engine.world.spawn((t, Painted::new(id, look).group(self.still), name()));
             }

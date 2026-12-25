@@ -579,9 +579,9 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
           Object.assign(target, { kind: 'multiview', fb, viewports: [sub.viewport], width, height, multiview: true });
         },
         end() {
-          if (!ownDepth) return;
-          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
-          gl.invalidateFramebuffer(gl.DRAW_FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
+          if (ownDepth) gl.invalidateFramebuffer(gl.DRAW_FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
+          // Pictures may be uploaded before the next frame; make sure it binds afresh.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         },
       };
     } catch (e) {
@@ -706,11 +706,13 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
       present() {
         // The page's canvas is antialiased and can't be a blit target of another size, so read back instead.
         const px = new Uint8Array(width * height * 4);
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+        // Both bindings at once: Chrome can lose track of which is which after a picture or canvas was uploaded, and
+        // the attachment below would then land on the framebuffer we draw to.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, read);
         mvTest.canvas.width = width * 2; mvTest.canvas.height = height;
         const ctx = mvTest.canvas.getContext('2d');
         for (let i = 0; i < 2; i++) {
-          gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, color, 0, i);
+          gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, color, 0, i);
           gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, px);
           const img = ctx.createImageData(width, height);
           for (let y = 0; y < height; y++) img.data.set(px.subarray((height - 1 - y) * width * 4, (height - y) * width * 4), y * width * 4);
