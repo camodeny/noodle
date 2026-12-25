@@ -16,7 +16,7 @@ vec3 tonemap(vec3 c) {
 float shadow() {
   highp vec3 s = vShadow.xyz * 0.5 + 0.5;
   // Four bilinear comparisons cover a soft 3x3 texel area.
-  const highp float o = 0.75 / SHADOW_SIZE;
+  highp float o = 0.75 * shadowScale.x;
   float lit = texture(uShadow, s + vec3(-o, -o, 0.0)) + texture(uShadow, s + vec3(o, -o, 0.0))
             + texture(uShadow, s + vec3(-o, o, 0.0)) + texture(uShadow, s + vec3(o, o, 0.0));
   highp vec2 e = abs(vShadow.xy);

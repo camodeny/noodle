@@ -3,7 +3,7 @@
 // The game is a plain .wasm file. It calls the functions in `createHost` and we call its `noodle_*` exports. Each frame
 // we write poses and buttons into one float block (layout: crates/noodle/src/app.rs) and call `noodle_frame`.
 
-const VIEWS = 8, HEAD = 56, HANDS = 64;
+const VIEWS = 8, HEAD = 56, HANDS = 64, MOUSE = 88;
 
 export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmUrl, dev = false, xrScale = 1, maxHz = 120, mvTest = false }) {
   const gl = canvas.getContext('webgl2', {
@@ -12,6 +12,8 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   if (!gl) throw new Error('This browser has no WebGL 2');
   const multiviewExt = gl.getExtension('OCULUS_multiview') ?? gl.getExtension('OVR_multiview2');
   const timer = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+  const parallel = gl.getExtension('KHR_parallel_shader_compile');
+  const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
 
   const state = { session: null, perf: { frames: 0, engineMs: 0 }, swaps: 0, mode: 'flat', stats: null, gl, knobs: [0, 0, 0, 0], probe: null };
   const status = (m) => { if (ui.status) ui.status.textContent = m; };
@@ -23,6 +25,11 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   // ---- the wasm side --------------------------------------------------------------------------------------------
   const programs = new Map(); // survives code swaps, so a new build doesn't recompile shaders
   const files = new Map();    // the same for assets
+  const pictures = new Map(); // and for textures made from image files
+  // What GL was last told, to skip telling it again. `SCRATCH` is the texture unit no shader reads.
+  const SCRATCH = gl.TEXTURE7, was = { program: null, view: 0, bits: 0, bound: [] };
+  gl.enable(gl.CULL_FACE);
+  gl.vertexAttrib4f(13, 1, 1, 1, 1); // the tint of meshes that have no copies of their own
   let game = null;
 
   async function loadGame(url) {
@@ -37,14 +44,19 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   function createHost() {
     let ex, u8, f32, vao = 0;
     const enabled = []; // per vertex array object, a bit for each attribute switched on
-    const objects = [null], owned = [];
-    const own = (o, free) => { objects.push(o); owned.push(() => free.call(gl, o)); return objects.length - 1; };
+    const objects = [null], owned = new Map(), spare = [];
+    const own = (o, free) => {
+      const id = spare.pop() ?? objects.length;
+      objects[id] = o; enabled[id] = 0;
+      owned.set(id, () => free.call(gl, o));
+      return id;
+    };
     const views = () => { if (u8.buffer !== ex.memory.buffer) { u8 = new Uint8Array(ex.memory.buffer); f32 = new Float32Array(ex.memory.buffer); } };
     const mem = () => { views(); return u8; };
     const text = (p, n) => new TextDecoder().decode(mem().subarray(p, p + n));
     const pending = [];
     const self = {
-      framePtr: 0, waiting: 0,
+      framePtr: 0, waiting: 0, compiling: false,
       attach(exports) {
         ex = exports;
         u8 = new Uint8Array(ex.memory.buffer); f32 = new Float32Array(ex.memory.buffer);
@@ -55,6 +67,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       },
       block() { views(); return f32.subarray(self.framePtr, self.framePtr + 128); },
       frame(now) {
+        was.program = null; was.bound.length = 0;
         for (const p of pending.splice(0)) self.asset(p, files.get(p));
         ex.noodle_frame(now);
       },
@@ -67,6 +80,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       },
       save() { const n = ex.noodle_save(); const p = ex.noodle_blob(); return mem().slice(p, p + n); },
       dispose() { owned.forEach((f) => f()); },
+      picture(t, i) { self.waiting++; return loadPicture(t, i).catch((e) => status(String(e))).finally(() => self.waiting--); },
     };
     self.imports = {
       log(level, p, n) { (level ? console.error : console.log)(`noodle ${text(p, n)}`); if (level) status(text(p, n)); },
@@ -84,12 +98,17 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       tone,
       program(vp, vn, fp, fn) {
         const src = [text(vp, vn), text(fp, fn)], key = src.join('\0');
-        if (!programs.has(key)) programs.set(key, link(...src));
+        if (!programs.has(key)) programs.set(key, compile(...src));
         objects.push(programs.get(key));
         return objects.length - 1;
       },
-      use_program(p) { gl.useProgram(objects[p].program); },
-      set_view(p, v) { gl.uniform1i(objects[p].view, v); },
+      program_state(p, wait) { const done = finish(objects[p], wait); self.compiling ||= !done; return done; },
+      use_program(p) {
+        const o = objects[p];
+        if (!o.done && finish(o, true) !== 1) throw new Error(o.error);
+        if (was.program !== o) gl.useProgram((was.program = o).program);
+        if (o.view && o.at !== was.view) gl.uniform1i(o.view, (o.at = was.view));
+      },
       create_buffer: () => own(gl.createBuffer(), gl.deleteBuffer),
       bind_buffer(t, b) { gl.bindBuffer(t, objects[b]); },
       buffer_data(t, p, n, usage) { gl.bufferData(t, mem(), usage, p, n); },
@@ -107,7 +126,43 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         gl.enableVertexAttribArray(loc);
         if (divisor) gl.vertexAttribDivisor(loc, divisor);
       },
-      draw(count, first, instances) { gl.drawElementsInstanced(gl.TRIANGLES, count, gl.UNSIGNED_INT, first, instances); },
+      draw(count, type, first, instances) { gl.drawElementsInstanced(gl.TRIANGLES, count, type, first, instances); },
+      delete(id) { owned.get(id)?.(); owned.delete(id); objects[id] = null; spare.push(id); },
+
+      // Textures. Flags: 1 repeat, 2 sRGB, 4 no mipmaps, 8 blocky.
+      create_texture: (flags) => own(newTexture(1, flags), freeTexture),
+      load_texture(p, n, flags) {
+        const names = text(p, n), key = flags + ' ' + names;
+        let t = pictures.get(key);
+        if (!t) {
+          const paths = names.split('\n');
+          pictures.set(key, (t = { ...newTexture(paths.length, flags), paths, key }));
+          paths.forEach((_, i) => self.picture(t, i));
+        }
+        objects.push(t);
+        return objects.length - 1;
+      },
+      texture_pixels(id, w, h, p) {
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        fillTexture(objects[id], w, h, mem().slice(p, p + w * h * 4));
+      },
+      texture_canvas(id, w, h, p, n) {
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        fillTexture(objects[id], w, h, paintCanvas(w, h, text(p, n)));
+      },
+      measure_text(fp, fn, p, n) { const c = pad(); c.font = text(fp, fn); return c.measureText(text(p, n)).width; },
+      bind_texture(unit, id) {
+        const t = objects[id];
+        if (was.bound[unit] === t) return;
+        was.bound[unit] = t;
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(t.target, t.tex);
+      },
+      loads: () => loads,
+      waiting: () => self.waiting,
+      can_multiview: () => (multiviewExt && (navigator.xr || mvTest) ? 1 : 0),
+      view_width: () => target.viewports[0]?.width ?? 1,
+      view_height: () => target.viewports[0]?.height ?? 1,
       draw_fullscreen() { gl.drawArrays(gl.TRIANGLES, 0, 3); },
       create_shadow_map(size) {
         const tex = gl.createTexture();
@@ -124,9 +179,12 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
         gl.drawBuffers([gl.NONE]);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        return own({ tex, fb }, (o) => { gl.deleteTexture(o.tex); gl.deleteFramebuffer(o.fb); });
+        was.bound[0] = null;
+        return own({ tex, fb, target: gl.TEXTURE_2D }, (o) => { gl.deleteTexture(o.tex); gl.deleteFramebuffer(o.fb); });
       },
       begin_shadow(id, size) {
+        self.imports.state(0);
+        was.view = 0;
         gl.bindFramebuffer(gl.FRAMEBUFFER, objects[id].fb);
         gl.viewport(0, 0, size, size);
         gl.enable(gl.DEPTH_TEST);
@@ -138,36 +196,133 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       begin_main(view) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb);
         const v = target.viewports[view];
+        was.view = view;
         gl.viewport(v.x, v.y, v.width, v.height);
         gl.enable(gl.DEPTH_TEST);
-        gl.enable(gl.CULL_FACE);
         // Clearing colour too saves a tiled GPU from loading last frame's pixels.
         if (view === 0) gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       },
       now: () => performance.now(),
-      state(pass) { // 0 solid things, 1 sky, 2 see-through
-        gl.depthFunc(pass === 1 ? gl.LEQUAL : gl.LESS); gl.depthMask(!pass);
-        if (pass === 2) { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); } else gl.disable(gl.BLEND);
+      // Bits (render.rs has their names): 0-1 blending (solid, alpha, additive, premultiplied), 2 both sides,
+      // 3 leave depth alone, 4 ignore depth, 5 draw at the far plane too.
+      state(bits) {
+        const changed = bits ^ was.bits, blend = bits & 3;
+        if (!changed) return;
+        was.bits = bits;
+        if (changed & 3) {
+          if (blend) {
+            gl.enable(gl.BLEND);
+            gl.blendFuncSeparate(blend === 3 ? gl.ONE : gl.SRC_ALPHA, blend === 2 ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+          } else gl.disable(gl.BLEND);
+        }
+        if (changed & 4) (bits & 4 ? gl.disable : gl.enable).call(gl, gl.CULL_FACE);
+        if (changed & 8) gl.depthMask(!(bits & 8));
+        if (changed & 48) gl.depthFunc(bits & 16 ? gl.ALWAYS : bits & 32 ? gl.LEQUAL : gl.LESS);
       },
     };
     return self;
   }
 
-  function link(vs, fs) {
+  // Compiling happens in the background where the browser can; `finish` collects the result.
+  function compile(vs, fs) {
     const program = gl.createProgram();
-    for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const shaders = [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]].map(([type, src]) => {
       const s = gl.createShader(type);
       gl.shaderSource(s, src);
       gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(s));
       gl.attachShader(program, s);
-      gl.deleteShader(s);
-    }
+      return s;
+    });
     gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error('link: ' + gl.getProgramInfoLog(program));
-    const block = gl.getUniformBlockIndex(program, 'Frame');
-    if (block !== gl.INVALID_INDEX) gl.uniformBlockBinding(program, block, 0);
-    return { program, view: gl.getUniformLocation(program, 'uView') }; // uShadow defaults to texture unit 0
+    return { program, shaders, done: 0 };
+  }
+  /// 0 still compiling, 1 ready, 2 broken.
+  function finish(o, wait) {
+    if (o.done) return o.done;
+    if (!wait && parallel && !gl.getProgramParameter(o.program, parallel.COMPLETION_STATUS_KHR)) return 0;
+    if (!gl.getProgramParameter(o.program, gl.LINK_STATUS)) {
+      o.error = 'shader: ' + (o.shaders.map((s) => gl.getShaderInfoLog(s)).find((l) => l) || gl.getProgramInfoLog(o.program));
+      console.error(o.error); status(o.error);
+      o.done = 2;
+    } else {
+      gl.useProgram(o.program); was.program = o;
+      for (const [slot, name] of ['Frame', 'Look'].entries()) {
+        const block = gl.getUniformBlockIndex(o.program, name);
+        if (block !== gl.INVALID_INDEX) gl.uniformBlockBinding(o.program, block, slot);
+      }
+      // The shadow map is texture unit 0, the default; a look's own textures follow it.
+      for (let i = 0; i < 4; i++) gl.uniform1i(gl.getUniformLocation(o.program, 'uTex' + i), i + 1);
+      o.view = gl.getUniformLocation(o.program, 'uView'); o.at = 0;
+      o.done = 1;
+    }
+    o.shaders.forEach((s) => gl.deleteShader(s));
+    return o.done;
+  }
+
+  // ---- textures -------------------------------------------------------------------------------------------------
+  let loads = 0; // pictures that have arrived, so far
+  function newTexture(layers, flags) {
+    const t = { tex: gl.createTexture(), target: layers > 1 ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D, layers, flags, width: 0, height: 0 };
+    gl.activeTexture(SCRATCH);
+    gl.bindTexture(t.target, t.tex);
+    const wrap = flags & 1 ? gl.REPEAT : gl.CLAMP_TO_EDGE, flat = flags & 8 ? gl.NEAREST : gl.LINEAR;
+    gl.texParameteri(t.target, gl.TEXTURE_WRAP_S, wrap);
+    gl.texParameteri(t.target, gl.TEXTURE_WRAP_T, wrap);
+    gl.texParameteri(t.target, gl.TEXTURE_MAG_FILTER, flat);
+    gl.texParameteri(t.target, gl.TEXTURE_MIN_FILTER, flags & 4 ? flat : flags & 8 ? gl.NEAREST_MIPMAP_LINEAR : gl.LINEAR_MIPMAP_LINEAR);
+    if (aniso && !(flags & 12)) gl.texParameteri(t.target, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 4);
+    // Until the real thing arrives: one see-through texel.
+    if (layers > 1) gl.texImage3D(t.target, 0, gl.RGBA8, 1, 1, layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(layers * 4));
+    else gl.texImage2D(t.target, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    return t;
+  }
+  function freeTexture(t) { gl.deleteTexture(t.tex); }
+  /// `pixels`: bytes, or anything the browser can draw.
+  function fillTexture(t, width, height, pixels, layer = 0) {
+    gl.activeTexture(SCRATCH);
+    gl.bindTexture(t.target, t.tex);
+    const format = t.flags & 2 ? gl.SRGB8_ALPHA8 : gl.RGBA8, resized = t.width !== width || t.height !== height;
+    Object.assign(t, { width, height });
+    if (t.layers > 1) {
+      if (resized) gl.texImage3D(t.target, 0, format, width, height, t.layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texSubImage3D(t.target, 0, 0, 0, layer, width, height, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    } else if (resized) gl.texImage2D(t.target, 0, format, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    else gl.texSubImage2D(t.target, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    if (!(t.flags & 4)) gl.generateMipmap(t.target);
+    loads++;
+  }
+  async function loadPicture(t, layer) {
+    const turn = ++asked, path = t.paths[layer];
+    const res = await fetch(assets + path, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`${path}: ${res.status}`);
+    // The colours exactly as painted: no profile conversion, and nothing multiplied by alpha.
+    const image = await createImageBitmap(await res.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+    if (isLatest(`picture ${layer} ${t.key}`, turn)) {
+      if (t.width && t.layers > 1 && (t.width !== image.width || t.height !== image.height)) {
+        status(`${path}: every picture in a texture array has to be ${t.width}x${t.height}`);
+      } else fillTexture(t, image.width, image.height, image, layer);
+    }
+    image.close();
+  }
+
+  // A canvas the game paints on by name: each line of `ops` is a method or `property=` of the browser's 2D canvas
+  // and its arguments, split by tabs. Strings start with a quote. (See crates/noodle/src/canvas.rs.)
+  let sheet = null;
+  const pad = () => (sheet ??= document.createElement('canvas').getContext('2d'));
+  function paintCanvas(width, height, ops) {
+    const c = pad();
+    c.canvas.width = width; c.canvas.height = height; // also clears it and forgets every setting
+    for (const line of ops.split('\n')) {
+      const [name, ...words] = line.split('\t'), args = words.map((w) => (w[0] === "'" ? w.slice(1) : Number(w)));
+      if (!name) continue;
+      if (!name.endsWith('=')) { c[name](...args); continue; }
+      const [property, kind] = name.slice(0, -1).split(':');
+      if (!kind) { c[property] = args[0]; continue; }
+      const g = kind === 'linear' ? c.createLinearGradient(...args.splice(0, 4)) : c.createRadialGradient(...args.splice(0, 6));
+      while (args.length) g.addColorStop(...args.splice(0, 2));
+      c[property] = g;
+    }
+    return c.canvas;
   }
 
   // Answers can come back in another order than they were asked for: an older one never replaces a newer one.
@@ -214,9 +369,9 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
 
   // ---- desktop simulator ----------------------------------------------------------------------------------------
   // Mouse and keyboard produce the same head, hands and buttons a headset would.
-  const sim = { yaw: 0, pitch: 0, reach: 0.45, keys: new Set(), mouse: [false, false, false] };
+  const sim = { yaw: 0, pitch: 0, reach: 0.45, keys: new Set(), mouse: [false, false, false], moved: [0, 0, 0], taken: false, last: 0 };
   window.addEventListener('keydown', (e) => {
-    if (['Space', 'Tab', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
+    if (['Space', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
     sim.keys.add(e.code);
   });
   window.addEventListener('keyup', (e) => sim.keys.delete(e.code));
@@ -229,12 +384,14 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   window.addEventListener('mouseup', (e) => { sim.mouse[e.button] = false; });
   window.addEventListener('mousemove', (e) => {
     if (document.pointerLockElement !== canvas) return;
-    sim.yaw -= e.movementX * 0.0025;
-    sim.pitch = Math.max(-1.54, Math.min(1.54, sim.pitch - e.movementY * 0.0025));
+    sim.moved[0] += e.movementX; sim.moved[1] += e.movementY;
+    if (!sim.taken) look(e.movementX * 0.0025, e.movementY * 0.0025);
   });
+  const look = (right, down) => { sim.yaw -= right; sim.pitch = Math.max(-1.54, Math.min(1.54, sim.pitch - down)); };
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
-    sim.reach = Math.max(0.2, Math.min(1.5, sim.reach - Math.sign(e.deltaY) * 0.05));
+    sim.moved[2] -= Math.sign(e.deltaY);
+    if (!sim.taken) sim.reach = Math.max(0.2, Math.min(1.5, sim.reach - Math.sign(e.deltaY) * 0.05));
   }, { passive: false });
   document.addEventListener('pointerlockchange', () => {
     const locked = document.pointerLockElement === canvas;
@@ -242,7 +399,15 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     ui.crosshair?.classList.toggle('hidden', !locked);
   });
 
-  function simulate(d) {
+  function simulate(d, now) {
+    const key = (k) => (sim.keys.has(k) ? 1 : 0);
+    const dt = Math.min(0.05, (now - sim.last) / 1000);
+    sim.last = now;
+    look((key('ArrowRight') - key('ArrowLeft')) * 1.8 * dt, (key('ArrowDown') - key('ArrowUp')) * 1.2 * dt);
+    // The game may want the mouse to itself: it is always told what the mouse did, and says when to leave the head alone.
+    sim.taken = d[MOUSE + 3] > 0;
+    d.set(sim.moved, MOUSE);
+    sim.moved.fill(0);
     const cy = Math.cos(sim.yaw / 2), sy = Math.sin(sim.yaw / 2), cp = Math.cos(sim.pitch / 2), sp = Math.sin(sim.pitch / 2);
     const q = [cy * sp, sy * cp, -sy * sp, cy * cp], head = [0, 1.6, 0];
     const at = ([x, y, z]) => {
@@ -250,7 +415,6 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       const tx = 2 * (b * z - c * y), ty = 2 * (c * x - a * z), tz = 2 * (a * y - b * x);
       return [head[0] + x + w * tx + b * tz - c * ty, head[1] + y + w * ty + c * tx - a * tz, head[2] + z + w * tz + a * ty - b * tx];
     };
-    const key = (k) => (sim.keys.has(k) ? 1 : 0);
     d[1] = 1;
     d[2] = key('Space') - key('ControlLeft');
     d.set([...head, ...q], HEAD);
@@ -270,7 +434,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       [key('KeyZ'), key('KeyX'), (lx / l) * run, (ly / l) * run, 0, key('KeyF'), key('KeyG'), key('Tab')]);
     // The right ray leaves from the eye, so the crosshair aims it. Q/C snap-turn, T aims a teleport.
     hand(HANDS + 32, [0.18, -0.22, -sim.reach], [0, 0, 0],
-      [sim.mouse[0] ? 1 : 0, sim.mouse[2] ? 1 : 0, key('KeyC') - key('KeyQ'), key('KeyT'), 0, key('KeyE'), key('KeyR'), 0]);
+      [sim.mouse[0] ? 1 : 0, sim.mouse[2] ? 1 : 0, key('KeyC') - key('KeyQ'), key('KeyT'), 0, key('KeyE'), key('KeyR') || key('KeyB'), 0]);
   }
 
   // ---- frames ---------------------------------------------------------------------------------------------------
@@ -290,13 +454,14 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   function runFrame(now) {
     if (game.dead) return;
     game.block().set(state.knobs, 4);
+    game.compiling = false;
     const t0 = performance.now();
     meter.gpuBegin();
     try { game.frame(now / 1000); } catch (e) { crashed(e); } finally { meter.gpuEnd(); }
     const ms = performance.now() - t0;
     state.perf.frames++; state.perf.engineMs += ms;
     meter.add(t0, ms);
-    if (!ready && !game.waiting) { ready = true; ui.loading?.classList.add('hidden'); }
+    if (!ready && !game.waiting && !game.compiling) { ready = true; ui.loading?.classList.add('hidden'); }
   }
 
   const resize = () => {
@@ -320,7 +485,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     } else {
       Object.assign(target, { kind: 'canvas', fb: null, viewports: [{ x: 0, y: 0, width, height }], width, height, multiview: false });
     }
-    simulate(d);
+    simulate(d, now);
     d[3] = target.multiview ? 1 : 0;
     runFrame(now);
     mvDebug?.present(width, height);
@@ -409,10 +574,9 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
           if (!depth) {
             if (!ownDepth) {
               ownDepth = gl.createTexture();
-              gl.activeTexture(gl.TEXTURE1);
+              gl.activeTexture(SCRATCH);
               gl.bindTexture(gl.TEXTURE_2D_ARRAY, ownDepth);
               gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.DEPTH_COMPONENT24, width, height, 2);
-              gl.activeTexture(gl.TEXTURE0);
             }
             depth = ownDepth;
           }
@@ -424,9 +588,9 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
           Object.assign(target, { kind: 'multiview', fb, viewports: [sub.viewport], width, height, multiview: true });
         },
         end() {
-          if (!ownDepth) return;
-          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
-          gl.invalidateFramebuffer(gl.DRAW_FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
+          if (ownDepth) gl.invalidateFramebuffer(gl.DRAW_FRAMEBUFFER, [gl.DEPTH_ATTACHMENT]);
+          // Pictures may be uploaded before the next frame; make sure it binds afresh.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         },
       };
     } catch (e) {
@@ -489,7 +653,8 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       // Tracked hands have no grip button; pinching both uses and grabs.
       d[o + 16] = src.hand ? b(0) : b(1);
       d[o + 17] = g.axes[2] ?? 0; d[o + 18] = -(g.axes[3] ?? 0);
-      for (const [k, i] of [[19, 3], [20, 4], [21, 5], [22, 6]]) d[o + k] = g.buttons[i]?.pressed ? 1 : 0;
+      // Button 6 is the thumb's resting place, not a button. Menu comes after it, or at 12 in some Quest browsers.
+      for (const [k, i] of [[19, 3], [20, 4], [21, 5], [22, 7], [22, 12]]) d[o + k] ||= g.buttons[i]?.pressed ? 1 : 0;
     }
     xr.begin(pose);
     d[3] = target.multiview ? 1 : 0;
@@ -537,10 +702,9 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     if (!multiviewExt) throw new Error('?mvtest needs a browser with OVR_multiview2');
     const array = (fmt) => {
       const t = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE1);
+      gl.activeTexture(SCRATCH);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
       gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, fmt, width, height, 2);
-      gl.activeTexture(gl.TEXTURE0);
       return t;
     };
     const color = array(gl.RGBA8), depth = array(gl.DEPTH_COMPONENT24), fb = gl.createFramebuffer(), read = gl.createFramebuffer();
@@ -552,11 +716,13 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       present() {
         // The page's canvas is antialiased and can't be a blit target of another size, so read back instead.
         const px = new Uint8Array(width * height * 4);
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+        // Both bindings at once: Chrome can lose track of which is which after a picture or canvas was uploaded, and
+        // the attachment below would then land on the framebuffer we draw to.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, read);
         mvTest.canvas.width = width * 2; mvTest.canvas.height = height;
         const ctx = mvTest.canvas.getContext('2d');
         for (let i = 0; i < 2; i++) {
-          gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, color, 0, i);
+          gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, color, 0, i);
           gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, px);
           const img = ctx.createImageData(width, height);
           for (let y = 0; y < height; y++) img.data.set(px.subarray((height - 1 - y) * width * 4, (height - y) * width * 4), y * width * 4);
@@ -592,7 +758,11 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   if (dev) {
     const events = new EventSource('/__noodle/events');
     const on = (name, f) => events.addEventListener(name, (e) => f(JSON.parse(e.data)));
-    on('asset', async ({ path }) => { await fetchFile(path); giveAsset(path); });
+    on('asset', async ({ path }) => {
+      const used = [...pictures.values()].filter((t) => t.paths.includes(path));
+      if (used.length) return void used.forEach((t) => game.picture(t, t.paths.indexOf(path)));
+      await fetchFile(path); giveAsset(path);
+    });
     on('building', () => status('Building…'));
     on('build-error', ({ message }) => { console.error(message); status(message); });
     on('code', ({ url }) => swapCode(url).catch((e) => status(String(e))));

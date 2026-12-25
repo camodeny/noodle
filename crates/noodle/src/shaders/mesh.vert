@@ -26,7 +26,7 @@ void main() {
   vNormal = normalize(cx * (aNormal.x / dot(cx, cx)) + cy * (aNormal.y / dot(cy, cy)) + cz * (aNormal.z / dot(cz, cz)));
   vWorld = w;
   vToEye = eye[VIEW].xyz - w;
-  vShadow = sunProj * vec4(w + vNormal * 0.02, 1.0);
+  vShadow = sunProj * vec4(w + vNormal * shadowScale.y, 1.0);
   vec3 c = aColor.rgb * iColor.rgb;    // colours are stored as square roots
   vColor = c * c;
   vEmissive = iEmissive.rgb * iEmissive.rgb * (iEmissive.a * iEmissive.a * 16.0);

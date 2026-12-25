@@ -8,7 +8,6 @@
 //! the right trigger is held. On a desktop, aim with the crosshair, hold the button to draw back, let go to shoot.
 //! B (or R on a keyboard) sets up the balls again.
 
-mod text;
 
 use noodle::prelude::*;
 
@@ -474,12 +473,13 @@ impl Billiards {
         let bad = m.alarm > 0.0;
         let lit = if bad { Material::glow(3.0, 0.12, 0.06) } else { Material::glow(0.15, 1.7, 0.6) };
         let dim = Material::glow(0.35, 0.42, 0.5);
+        let (bright, faint) = (hex(if bad { 0xff6a55 } else { 0x70ffc0 }), hex(0xa8b4c4));
         let r = &mut engine.render;
         let at = |x: f32, y: f32| Transform::at(vec3(x, y, -2.19));
-        text::draw(r, &at(0.0, 2.02), if bad { "THE PHYSICS CHEATED" } else { "MOMENTUM KEPT" }, 0.07, if bad { &lit } else { &dim });
-        text::draw(r, &at(0.0, 1.73), &format!("{:.1}%", m.kept.max(0.0)), 0.3, &lit);
-        text::draw(r, &at(-0.5, 1.38), &format!("HITS {}", m.hits), 0.06, &dim);
-        text::draw(r, &at(0.5, 1.38), &format!("WORST {:.1}", m.worst.max(0.0)), 0.06, &dim);
+        r.text(&at(0.0, 2.02), if bad { "THE PHYSICS CHEATED" } else { "MOMENTUM KEPT" }, 0.07, if bad { bright } else { faint });
+        r.text(&at(0.0, 1.73), &format!("{:.1}%", m.kept.max(0.0)), 0.3, bright);
+        r.text(&at(-0.5, 1.38), &format!("HITS {}", m.hits), 0.06, faint);
+        r.text(&at(0.5, 1.38), &format!("WORST {:.1}", m.worst.max(0.0)), 0.06, faint);
         // A bar as long as the share that was kept, with a mark where it should end.
         let full = 1.8;
         let long = (m.kept / 100.0).clamp(0.0, 1.0) * full;
@@ -487,7 +487,7 @@ impl Billiards {
         r.draw(r.cube, &Transform::at(vec3(full * 0.5, 1.24, -2.19)).scaled(vec3(0.008, 0.07, 0.012)), &dim);
         // CHEAT, beside its button.
         let sign = Transform::new(vec3(1.2, 1.12, 0.2), Quat::rot_y(-0.6));
-        text::draw(r, &sign, if self.cheating { "CHEAT ON" } else { "CHEAT" }, 0.035, if self.cheating { &lit } else { &dim });
+        r.text(&sign, if self.cheating { "CHEAT ON" } else { "CHEAT" }, 0.035, if self.cheating { bright } else { faint });
 
         // Everything the balls carry together, as one arrow over the table.
         let sum = m.before.iter().fold((Vec3::ZERO, Vec3::ZERO), |s, b| (s.0 + b.2.flat(), s.1 + b.1 * b.2.flat().len()));

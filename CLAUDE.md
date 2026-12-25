@@ -25,5 +25,8 @@ game needs something from the engine, add it here as a feature any game could us
   - `noodle-step.mjs old.wasm new.wasm`: steady physics timing. Check it after touching the solver.
 
 ## Gotchas
+- Painted looks: `look.rs` says what they are, `paint.rs` draws them, `shaders/look.glsl` is what their shaders share. Whatever a
+  shader reads per vertex or copy is numbered in both `look.glsl` and `PaintMesh::slot`. `FrameUniforms` mirrors `common.glsl`.
+- After touching them, `tools/webtest/noodle-paint.mjs` compares them with three.js and `noodle-live-paint.mjs` tests live edits.
 - GPU timer queries are illegal while a multiview framebuffer is bound: draws get dropped silently.
 - Wasm must be built with `tools/wasm.toml` (SIMD); without them physics falls back to slow plain arrays.

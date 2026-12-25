@@ -1,12 +1,14 @@
 //! The engine object games work with, the frame loop, and what the browser runtime calls.
 
 pub use crate::ecs::{Entity, World};
+use crate::assets::Assets;
 use crate::host;
 use crate::input::*;
 use crate::interact::*;
 use crate::math::*;
 use crate::particles::Particles;
 use crate::physics::*;
+use crate::player::Player;
 use crate::render::*;
 use crate::{error, info, scene};
 
@@ -16,6 +18,9 @@ pub trait Game: 'static {
     where
         Self: Sized;
     fn update(&mut self, engine: &mut Engine);
+    /// Every frame after physics, when the player and everything else is where it will be drawn. Draw what goes with the
+    /// hands and head here (`Renderer::paint`, `stroke`), or it trails behind on a moving platform.
+    fn after_physics(&mut self, _engine: &mut Engine) {}
 }
 
 /// Component: free-form label from the scene file.
@@ -59,6 +64,8 @@ pub struct Engine {
     pub render: Renderer,
     pub input: Input,
     pub particles: Particles,
+    /// Files the game asked for.
+    pub assets: Assets,
     /// Four numbers the page can set (`noodle.state.knobs`), for tools and tests.
     pub knobs: [f32; 4],
     /// What happened this frame.
@@ -67,6 +74,11 @@ pub struct Engine {
     pub dt: f32,
     pub walk_speed: f32,
     pub show_hands: bool,
+    /// Pointing rays, in VR.
+    pub show_lasers: bool,
+    /// May each hand pick things up? For when the grip means something else for a while. A hand keeps what it holds.
+    pub can_grab: [bool; 2],
+    pub player: Player,
     pub(crate) focus: [Focus; 2],
     pub(crate) moving: Moving,
     /// Where the player was last frame.
@@ -78,19 +90,23 @@ pub struct Engine {
 }
 
 impl Engine {
-    fn new() -> Engine {
+    pub(crate) fn new() -> Engine {
         Engine {
             world: World::default(),
             physics: Physics::default(),
             render: Renderer::default(),
             input: Input::default(),
             particles: Particles::default(),
+            assets: Assets::default(),
             knobs: [0.0; 4],
             events: Vec::new(),
             time: 0.0,
             dt: 1.0 / 72.0,
             walk_speed: 2.5,
             show_hands: true,
+            show_lasers: true,
+            can_grab: [true; 2],
+            player: Player::default(),
             focus: Default::default(),
             moving: Default::default(),
             last_rig: Transform::default(),
@@ -109,7 +125,11 @@ impl Engine {
         self.scene = Some(path.to_string());
         host::request_asset(path.as_ptr(), path.len());
     }
-    fn asset(&mut self, path: &str, data: &[u8]) {
+    /// Is everything asked for here: files, levels and textures?
+    pub fn loaded(&self) -> bool {
+        self.assets.loaded() && host::waiting() == 0
+    }
+    pub(crate) fn asset(&mut self, path: &str, data: &[u8]) {
         if self.scene.as_deref() == Some(path) {
             match scene::build(self, &String::from_utf8_lossy(data)) {
                 Ok(n) => info!("scene {path}: {n} entities"),
@@ -118,6 +138,8 @@ impl Engine {
             if let Some(r) = self.restore.take() {
                 self.apply_snapshot(&r);
             }
+        } else if !self.render.painter.source_arrived(path, data) {
+            self.assets.deliver(path, data);
         }
     }
     /// Give an entity a physics body at its current transform.
@@ -125,6 +147,35 @@ impl Engine {
         let t = self.world.get::<Transform>(e).copied().unwrap_or_default();
         let id = self.physics.add(body, t.pos, t.rot, Some(e));
         self.world.insert(e, Rigid(id));
+    }
+    /// An entity's physics body.
+    pub fn body(&self, e: Entity) -> Option<&BodyState> {
+        self.physics.get(self.world.get::<Rigid>(e)?.0)
+    }
+    /// The same, to change. Wakes it up.
+    pub fn body_mut(&mut self, e: Entity) -> Option<&mut BodyState> {
+        let id = self.world.get::<Rigid>(e)?.0;
+        self.physics.get(id)?;
+        Some(self.physics.body_mut(id))
+    }
+    /// Put an entity somewhere else at once, with its body.
+    pub fn teleport(&mut self, e: Entity, pos: Vec3, rot: Quat) {
+        if let Some(r) = self.world.get::<Rigid>(e).copied() {
+            self.physics.teleport(r.0, pos, rot);
+        }
+        if let Some(t) = self.world.get_mut::<Transform>(e) {
+            (t.pos, t.rot) = (pos, rot);
+        }
+    }
+    /// Make an entity this many times bigger, looks and body alike. Its mass stays the same.
+    pub fn resize(&mut self, e: Entity, by: Vec3) {
+        if let Some(t) = self.world.get_mut::<Transform>(e) {
+            t.scale *= by;
+        }
+        if let Some(r) = self.world.get::<Rigid>(e).copied() {
+            let shape = self.physics.body(r.0).shape.scaled(by);
+            self.physics.set_shape(r.0, shape);
+        }
     }
     /// Spawn something visible and solid in one go.
     pub fn spawn_solid(&mut self, t: Transform, model: Model, body: &Body) -> Entity {
@@ -204,6 +255,7 @@ impl Engine {
         let pose = |i: usize| Transform::new(v(i), Quat { x: f[i + 3], y: f[i + 4], z: f[i + 5], w: f[i + 6] }.normalize());
         self.input.flat = f[1] != 0.0;
         self.input.fly = f[2];
+        self.input.mouse = Mouse { dx: f[MOUSE], dy: f[MOUSE + 1], wheel: f[MOUSE + 2] };
         self.knobs.copy_from_slice(&f[4..8]);
         self.input.head_local = pose(HEAD);
         for (i, h) in self.input.hands.iter_mut().enumerate() {
@@ -235,10 +287,15 @@ impl Engine {
         // Past that point the world runs in slow motion instead of locking up.
         let steps = (self.dt * 60.0 - 0.05).ceil().clamp(1.0, 2.0);
         let h = (self.dt / steps).min(1.0 / 55.0);
+        let footing = self.mark_footing();
+        self.physics.begin_frame();
         for i in 0..steps as u32 {
-            self.drive_held(h * (steps - i as f32));
+            let left = h * (steps - i as f32);
+            self.physics.steer(left);
+            self.drive_held(left);
             self.physics.step(h);
         }
+        self.physics.end_frame();
         for b in &self.physics.bodies {
             if b.asleep || b.kind == BodyKind::Static {
                 continue;
@@ -247,6 +304,7 @@ impl Engine {
                 (t.pos, t.rot) = (b.pos, b.rot);
             }
         }
+        self.stand(footing);
     }
 }
 
@@ -255,15 +313,17 @@ impl Engine {
 /// Layout of the per-frame block `web/noodle.js` fills in:
 /// `[0]` view count, `[1]` 1 on the desktop, `[2]` fly up/down, `[3]` 1 when the target is multiview, `[4..8]` knobs,
 /// `[8..]` two views of 24 (position 3, rotation 4, projection 16), `[56..]` head pose 7,
-/// `[64..]` two hands of 32 (tracked, grip 7, aim 7, trigger, squeeze, stick x/y, stick click, A/X, B/Y, menu).
+/// `[64..]` two hands of 32 (tracked, grip 7, aim 7, trigger, squeeze, stick x/y, stick click, A/X, B/Y, menu),
+/// `[88..91]` mouse movement and wheel on the desktop, and `[91]`, written by the engine: 1 while the game has the mouse.
 pub const FRAME: usize = 128;
-const VIEWS: usize = 8;
-const HEAD: usize = 56;
-const HANDS: usize = 64;
+pub(crate) const VIEWS: usize = 8;
+pub(crate) const HEAD: usize = 56;
+pub(crate) const HANDS: usize = 64;
+pub(crate) const MOUSE: usize = 88;
 
 pub struct Runtime {
     pub frame: [f32; FRAME],
-    engine: Engine,
+    pub(crate) engine: Engine,
     game: Box<dyn Game>,
     last: f64,
     stats: [f32; 10],
@@ -275,6 +335,9 @@ impl Runtime {
         std::panic::set_hook(Box::new(|p| host::log_str(1, &p.to_string())));
         let mut engine = Engine::new();
         let game = Box::new(G::new(&mut engine));
+        Runtime::with(engine, game)
+    }
+    pub(crate) fn with(engine: Engine, game: Box<dyn Game>) -> Runtime {
         Runtime { frame: [0.0; FRAME], engine, game, last: 0.0, stats: [0.0; 10], blob: Vec::new() }
     }
 
@@ -292,11 +355,15 @@ impl Runtime {
             h.track(now, &rig);
         }
         e.events.clear();
+        e.assets.next_frame();
+        e.render.time = now;
         e.interact();
         self.game.update(e);
+        self.frame[MOUSE + 3] = e.input.take_mouse as u32 as f32;
         let t0 = host::now();
         e.step_physics();
         let t1 = host::now();
+        self.game.after_physics(e);
         e.particles.update(e.dt);
         let t2 = host::now();
         e.draw_hands();

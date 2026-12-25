@@ -8,6 +8,8 @@ struct Bench {
     now: (u32, usize),
     ball: Option<MeshId>,
     many: Vec<MeshId>,
+    painted: Vec<MeshId>,
+    look: LookId,
 }
 struct Spin(f32);
 
@@ -15,7 +17,7 @@ impl Game for Bench {
     fn new(engine: &mut Engine) -> Self {
         engine.render.env.sky = srgb(0.52, 0.7, 0.92);
         engine.show_hands = false;
-        Bench { now: (99, 0), ball: None, many: Vec::new() }
+        Bench { now: (99, 0), ball: None, many: Vec::new(), painted: Vec::new(), look: engine.render.add_look(Look::toon(0.3)) }
     }
 
     fn update(&mut self, engine: &mut Engine) {
@@ -98,6 +100,16 @@ impl Bench {
                 let t = Transform::at(spot(i, n, 0.3)).scaled(vec3(0.1, 0.6, 0.1));
                 engine.world.spawn((t, Model { fixed: true, ..Model::new(cube, color(i)) }));
             }),
+            // The same for painted things, which keep what the GPU was told.
+            8 => {
+                while self.painted.len() < n {
+                    let k = self.painted.len() as f32;
+                    self.painted.push(engine.render.add_painted(&Mesh::capsule(0.1, 0.05 + k * 1e-4, 6)));
+                }
+                for i in 0..n {
+                    engine.world.spawn((Transform::at(spot(i, n, 1.0)), Painted::new(self.painted[i], self.look).tint(hex(0xffcf70))));
+                }
+            }
             // Boxes in a heap about five deep, never allowed to sleep.
             5 => {
                 let side = ((n as f32 / 5.0).sqrt().ceil() as usize).max(1);

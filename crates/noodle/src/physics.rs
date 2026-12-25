@@ -5,9 +5,15 @@
 //! motion needs no interpolation and no extra frame of latency. Resting groups go to sleep and cost nothing.
 
 use crate::ecs::Entity;
+use crate::heights::*;
 use crate::math::*;
 use crate::shape::*;
 use crate::simd::*;
+
+mod joints;
+mod queries;
+pub use joints::*;
+pub use queries::*;
 
 pub type BodyId = u32;
 
@@ -29,17 +35,38 @@ pub struct Body {
     pub restitution: f32,
     pub velocity: Vec3,
     pub angular: Vec3,
+    /// How strongly gravity pulls on it: 0 floats, 1 is normal.
+    pub gravity: f32,
+    /// How quickly moving and turning die away on their own: the share lost per second, roughly.
+    pub drag: f32,
+    pub spin_drag: f32,
+    pub sensor: bool,
 }
 
 impl Body {
     pub fn new(kind: BodyKind, shape: Shape) -> Body {
-        Body { kind, shape, mass: None, friction: 0.6, restitution: 0.0, velocity: Vec3::ZERO, angular: Vec3::ZERO }
+        Body {
+            kind,
+            shape,
+            mass: None,
+            friction: 0.6,
+            restitution: 0.0,
+            velocity: Vec3::ZERO,
+            angular: Vec3::ZERO,
+            gravity: 1.0,
+            drag: 0.0,
+            spin_drag: 0.5,
+            sensor: false,
+        }
     }
     pub fn dynamic(shape: Shape) -> Body {
         Body::new(BodyKind::Dynamic, shape)
     }
     pub fn fixed(shape: Shape) -> Body {
         Body::new(BodyKind::Static, shape)
+    }
+    pub fn kinematic(shape: Shape) -> Body {
+        Body::new(BodyKind::Kinematic, shape)
     }
     pub fn mass(mut self, kg: f32) -> Body {
         self.mass = Some(kg);
@@ -53,6 +80,36 @@ impl Body {
         self.restitution = restitution;
         self
     }
+    pub fn friction(mut self, friction: f32) -> Body {
+        self.friction = friction;
+        self
+    }
+    pub fn gravity(mut self, scale: f32) -> Body {
+        self.gravity = scale;
+        self
+    }
+    pub fn drag(mut self, moving: f32, turning: f32) -> Body {
+        (self.drag, self.spin_drag) = (moving, turning);
+        self
+    }
+    /// Seen by rays and overlap tests, but nothing bumps into it.
+    pub fn sensor(mut self) -> Body {
+        self.sensor = true;
+        self
+    }
+}
+
+/// What a body does for a player standing on it (see `Player`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Footing {
+    /// Feet go straight through.
+    None,
+    /// Holds the player up, but moves on without them. For things that follow the player, which would otherwise carry each
+    /// other off.
+    Holds,
+    /// Holds the player up and takes them along.
+    #[default]
+    Carries,
 }
 
 pub struct BodyState {
@@ -66,17 +123,27 @@ pub struct BodyState {
     pub friction: f32,
     pub restitution: f32,
     pub gravity: f32,
+    pub drag: f32,
+    pub spin_drag: f32,
+    pub footing: Footing,
+    /// In a hand: weightless, and steered by it.
+    pub(crate) held: bool,
+    /// Change it with `Physics::set_sensor`.
+    pub(crate) sensor: bool,
+    mass: f32,
     pub inv_mass: f32,
     /// Everything that can't be pushed (floors, walls, kinematic things) gave it this much momentum this frame, when
     /// `Physics::track_outside` is on.
     pub outside: Vec3,
     inv_inertia_local: Vec3,
     pub asleep: bool,
-    /// Never sleeps while set (held objects).
+    /// Never sleeps while set.
     pub keep_awake: bool,
     still: f32,
     size: f32,
     used: bool,
+    /// How many welds it is part of.
+    bonds: u32,
     /// Just added or teleported: whatever sleeps where it landed has to take notice.
     fresh: bool,
     // Derived each step.
@@ -155,15 +222,6 @@ struct Cached {
     pressed: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct RayHit {
-    pub body: BodyId,
-    pub entity: Option<Entity>,
-    pub distance: f32,
-    pub point: Vec3,
-    pub normal: Vec3,
-}
-
 /// A notable impact this frame, for sounds and effects.
 #[derive(Clone, Copy, Debug)]
 pub struct Impact {
@@ -184,11 +242,17 @@ pub struct Physics {
     pub impacts: Vec<Impact>,
     /// Keep `BodyState::outside` up to date. Costs a little, so it is off unless asked for.
     pub track_outside: bool,
+    joints: Vec<Joint>,
+    last_joint: JointId,
+    /// Where kinematic bodies are being taken this frame, and which ones were last frame.
+    goals: Vec<(BodyId, Vec3, Quat)>,
+    driven: Vec<BodyId>,
     order: Vec<BodyId>,
     cache: Vec<Cached>,
     cache_old: Vec<Cached>,
     blocks: Vec<Block>,
     motion: Vec<Motion>,
+    drift: Vec<[F4; 4]>,
     /// Inverse inertia, one column to a register.
     inertia: Vec<[F4; 3]>,
     pairs: Vec<u64>,
@@ -234,11 +298,16 @@ impl Default for Physics {
             substep_rate: 240.0,
             impacts: Vec::new(),
             track_outside: false,
+            joints: Vec::new(),
+            last_joint: 0,
+            goals: Vec::new(),
+            driven: Vec::new(),
             order: Vec::new(),
             cache: Vec::new(),
             cache_old: Vec::new(),
             blocks: Vec::new(),
             motion: Vec::new(),
+            drift: Vec::new(),
             inertia: Vec::new(),
             pairs: Vec::new(),
             sweep: Vec::new(),
@@ -261,9 +330,11 @@ impl Physics {
             crate::error!("a body with an impossible size was made 1 cm small: {:?}", body.shape);
             body.shape = Shape::Sphere(0.01);
         }
-        let dynamic = body.kind == BodyKind::Dynamic;
+        if matches!(body.shape, Shape::Heights(_)) && body.kind == BodyKind::Dynamic {
+            crate::error!("a landscape can't be pushed around, so it was made static");
+            body.kind = BodyKind::Static;
+        }
         let mass = body.mass.unwrap_or_else(|| body.shape.volume() * 1000.0).max(1e-3);
-        let i = (body.shape.unit_inertia() * mass).max(Vec3::splat(1e-12));
         let mut state = BodyState {
             entity,
             kind: body.kind,
@@ -274,19 +345,27 @@ impl Physics {
             ang: body.angular,
             friction: body.friction,
             restitution: body.restitution,
-            gravity: 1.0,
-            inv_mass: if dynamic { 1.0 / mass } else { 0.0 },
-            inv_inertia_local: if dynamic { vec3(1.0 / i.x, 1.0 / i.y, 1.0 / i.z) } else { Vec3::ZERO },
+            gravity: body.gravity,
+            drag: body.drag,
+            spin_drag: body.spin_drag,
+            footing: Footing::default(),
+            held: false,
+            sensor: body.sensor,
+            mass,
+            inv_mass: 0.0,
+            inv_inertia_local: Vec3::ZERO,
             outside: Vec3::ZERO,
             asleep: false,
             keep_awake: false,
             still: 0.0,
-            size: body.shape.world_half(&Mat3::from_quat(Quat::IDENTITY)).max_element(),
+            size: 0.0,
             used: true,
+            bonds: 0,
             fresh: true,
             r: Mat3::ZERO,
             aabb: (Vec3::ZERO, Vec3::ZERO),
         };
+        state.weigh();
         state.sanitise();
         state.refresh(0.0);
         let id = match self.free.pop() {
@@ -299,7 +378,9 @@ impl Physics {
                 self.bodies.len() as u32 - 1
             }
         };
-        self.order.push(id);
+        if !body.sensor {
+            self.order.push(id);
+        }
         id
     }
     pub fn remove(&mut self, id: BodyId) {
@@ -308,6 +389,9 @@ impl Physics {
         }
         let aabb = self.bodies[id as usize].aabb;
         self.wake_near(aabb.0, aabb.1);
+        self.unweld_all(id);
+        self.goals.retain(|g| g.0 != id);
+        self.driven.retain(|d| *d != id);
         self.bodies[id as usize].used = false;
         self.bodies[id as usize].entity = None;
         self.dead.push(id);
@@ -349,6 +433,99 @@ impl Physics {
         b.sanitise();
         b.refresh(0.0);
     }
+    /// The body, unless it has been removed.
+    pub fn get(&self, id: BodyId) -> Option<&BodyState> {
+        self.bodies.get(id as usize).filter(|b| b.used)
+    }
+    /// Something about it is about to change: wake it and its neighbours, and drop what was remembered about its contacts.
+    fn disturb(&mut self, id: BodyId) -> &mut BodyState {
+        let (lo, hi) = self.bodies[id as usize].aabb;
+        self.wake_near(lo, hi);
+        self.forget(id);
+        self.relax_welds(id);
+        let b = self.body_mut(id);
+        b.fresh = true;
+        b
+    }
+    fn forget(&mut self, id: BodyId) {
+        self.cache.retain(|c| (c.key >> 32) as u32 != id && c.key as u32 != id);
+    }
+    /// Turn a body static, kinematic or dynamic. Making a dynamic body kinematic freezes it where it is, and making it
+    /// dynamic again lets go.
+    pub fn set_kind(&mut self, id: BodyId, kind: BodyKind) {
+        let b = &self.bodies[id as usize];
+        if b.kind == kind || matches!(b.shape, Shape::Heights(_)) && kind == BodyKind::Dynamic {
+            return;
+        }
+        let b = self.disturb(id);
+        b.kind = kind;
+        if kind != BodyKind::Dynamic {
+            (b.vel, b.ang) = (Vec3::ZERO, Vec3::ZERO);
+        }
+        b.weigh();
+    }
+    /// Give a body another shape. Its mass stays the same.
+    pub fn set_shape(&mut self, id: BodyId, shape: Shape) {
+        let half = shape.world_half(&Mat3::from_quat(Quat::IDENTITY));
+        if !(half.is_finite() && half.x.min(half.y).min(half.z) > 0.0) {
+            return crate::error!("a body was given an impossible size, so it kept the old one: {shape:?}");
+        }
+        let b = self.disturb(id);
+        b.shape = shape;
+        b.weigh();
+        b.refresh(0.0);
+        let (lo, hi) = b.aabb;
+        self.wake_near(lo, hi);
+    }
+    /// Read it back with `BodyState::mass`.
+    pub fn set_mass(&mut self, id: BodyId, kg: f32) {
+        self.relax_welds(id);
+        let b = self.body_mut(id);
+        if kg.is_finite() {
+            b.mass = kg.max(1e-3);
+            b.weigh();
+        }
+    }
+    /// Make a body solid, or something that is only noticed.
+    pub fn set_sensor(&mut self, id: BodyId, sensor: bool) {
+        if self.bodies[id as usize].sensor == sensor {
+            return;
+        }
+        self.disturb(id).sensor = sensor;
+        if sensor { self.order.retain(|o| *o != id) } else { self.order.push(id) }
+    }
+    /// Take a kinematic body to this pose over the coming frame, carrying and pushing whatever is in the way. Call it every
+    /// frame while it should move: it stops when the calls do.
+    pub fn move_to(&mut self, id: BodyId, pos: Vec3, rot: Quat) {
+        self.goals.retain(|g| g.0 != id);
+        self.goals.push((id, pos, rot));
+    }
+    /// Give everything with somewhere to be the speed that gets it there in time. Call before each step.
+    pub(crate) fn steer(&mut self, time_left: f32) {
+        for (id, pos, rot) in &self.goals {
+            let b = &mut self.bodies[*id as usize];
+            if !b.used || b.kind != BodyKind::Kinematic {
+                continue;
+            }
+            let (go, turn) = (*pos - b.pos, (*rot * b.rot.conj()).to_rotation_vector());
+            // Close enough is there: creeping the last hair would keep everything on top of it awake.
+            b.vel = if go.len2() > 1e-10 { (go / time_left).clamp_len(60.0) } else { Vec3::ZERO };
+            b.ang = if turn.len2() > 1e-8 { (turn / time_left).clamp_len(60.0) } else { Vec3::ZERO };
+        }
+    }
+    /// The frame's steps are about to begin: what nobody moves any more comes to a stop.
+    pub(crate) fn begin_frame(&mut self) {
+        for id in std::mem::take(&mut self.driven) {
+            let b = &mut self.bodies[id as usize];
+            if b.used && b.kind == BodyKind::Kinematic && !self.goals.iter().any(|g| g.0 == id) {
+                (b.vel, b.ang) = (Vec3::ZERO, Vec3::ZERO);
+            }
+        }
+        self.driven.extend(self.goals.iter().map(|g| g.0));
+    }
+    pub(crate) fn end_frame(&mut self) {
+        self.goals.clear();
+    }
     pub fn contacts(&self) -> usize {
         self.cache.iter().filter(|c| c.stamp == self.stamp).map(|c| c.count).sum()
     }
@@ -358,43 +535,11 @@ impl Physics {
         (used, self.bodies.iter().filter(|b| b.used && b.kind == BodyKind::Dynamic && !b.asleep).count())
     }
 
-    /// Nearest hit along unit `dir`.
-    pub fn raycast(&self, o: Vec3, dir: Vec3, max: f32, skip: Option<BodyId>) -> Option<RayHit> {
-        let inv = vec3(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
-        let mut best: Option<RayHit> = None;
-        for (i, b) in self.bodies.iter().enumerate() {
-            if !b.used || Some(i as u32) == skip {
-                continue;
-            }
-            let limit = best.map_or(max, |h| h.distance);
-            let (t0, t1) = ((b.aabb.0 - o) * inv, (b.aabb.1 - o) * inv);
-            let (lo, hi) = (t0.min(t1), t0.max(t1));
-            if lo.max_element().max(0.0) > hi.x.min(hi.y).min(hi.z).min(limit) {
-                continue;
-            }
-            if let Some((t, n)) = b.shape.raycast(b.r.tmul(o - b.pos), b.r.tmul(dir), limit) {
-                best = Some(RayHit { body: i as u32, entity: b.entity, distance: t, point: o + dir * t, normal: b.r * n });
-            }
-        }
-        best
-    }
-    /// Bodies within `radius` of a point, nearest first.
-    pub fn overlap_sphere(&self, p: Vec3, radius: f32) -> Vec<(BodyId, f32)> {
-        let r = Vec3::splat(radius);
-        let mut out: Vec<_> = self
-            .bodies
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.used && overlap((p - r, p + r), b.aabb))
-            .map(|(i, b)| (i as u32, b.shape.distance(b.r.tmul(p - b.pos)).0))
-            .filter(|(_, d)| *d <= radius)
-            .collect();
-        out.sort_by(|a, b| a.1.total_cmp(&b.1));
-        out
-    }
-
     pub fn step(&mut self, dt: f32) {
         self.bury();
+        if !self.joints.is_empty() {
+            self.wake_welded();
+        }
         self.stamp = self.stamp.wrapping_add(1);
         for b in self.bodies.iter_mut().filter(|b| b.used && b.kind != BodyKind::Static && !b.asleep) {
             b.sanitise();
@@ -474,7 +619,7 @@ impl Physics {
         if !self.bodies.iter().any(|b| b.used && b.asleep) {
             return false;
         }
-        let moves = |b: &BodyState| b.fresh || b.drives() || b.inv_mass > 0.0 && !b.asleep && (b.vel.len2() > RESTING * RESTING || b.keep_awake);
+        let moves = |b: &BodyState| b.fresh || b.drives() || b.inv_mass > 0.0 && !b.asleep && (b.vel.len2() > RESTING * RESTING || b.restless());
         // Things at rest pass a blow on whether or not they have dozed off yet.
         let rests = |b: &BodyState| b.inv_mass > 0.0 && !moves(b);
         let bodies = &self.bodies;
@@ -515,9 +660,12 @@ impl Physics {
             }
         }
         (self.woken, self.seen) = (hit, seen);
-        any
+        // One end of a weld can't take a blow without the other.
+        any | (any && !self.joints.is_empty() && self.wake_welded())
     }
 
+    // Kept apart from the rest: one huge function is more than the browser's compiler optimises well.
+    #[inline(never)]
     fn collide(&mut self, dt: f32) {
         self.motion.clear();
         self.inertia.clear();
@@ -541,22 +689,31 @@ impl Physics {
         self.blocks.clear();
         let mut open = [0usize; OPEN];
         let mut open_count = 0;
-        let mut olds = self.cache_old.iter().peekable();
+        let olds = &self.cache_old;
+        let mut next = 0;
+        let unknown = Cached::default();
         self.strained = false;
         // Pairs asleep together aren't looked at, but their memory is kept for when they wake.
         let keep = |c: &Cached, bodies: &[BodyState]| bodies[(c.key >> 32) as usize].idle() && bodies[c.key as u32 as usize].idle();
 
         for &key in &self.pairs {
-            let mut old = Cached::default();
-            while let Some(o) = olds.next_if(|o| o.key <= key) {
-                if o.key == key {
-                    old = *o;
-                } else if keep(o, &self.bodies) {
+            while let Some(o) = olds.get(next).filter(|o| o.key < key) {
+                if keep(o, &self.bodies) {
                     self.cache.push(*o);
                 }
+                next += 1;
             }
+            let first = next;
+            while olds.get(next).is_some_and(|o| o.key == key) {
+                next += 1;
+            }
+            let mine = &olds[first..next];
+            let old = mine.first().unwrap_or(&unknown);
             let (ia, ib) = ((key >> 32) as u32, key as u32);
             let (a, b) = (&self.bodies[ia as usize], &self.bodies[ib as usize]);
+            if a.bonds > 0 && b.bonds > 0 && self.welded(ia, ib) {
+                continue;
+            }
             // Look ahead by the approach speed so fast things can't pass through thin ones.
             let reach = ((a.vel - b.vel).len() + a.ang.len() * a.size + b.ang.len() * b.size) * dt;
             let rel = Transform { pos: a.r.tmul(b.pos - a.pos), rot: a.rot.conj() * b.rot, scale: Vec3::ONE };
@@ -566,14 +723,55 @@ impl Physics {
             let same = same && reach < 0.01 && (a.vel - b.vel).dot(a.r * old.normal) < 0.1;
             // Still apart, and no closer than before.
             if same && old.count == 0 && reach < 0.005 {
-                self.cache.push(Cached { stamp: self.stamp, ..old });
+                self.cache.push(Cached { stamp: self.stamp, ..*old });
                 continue;
             }
-            let new = if same && old.count > 0 {
+            // Contact found with the two at these poses, matched up with what was there before.
+            let recall = |m: &Manifold, pa: &Pose, pb: &Pose, old: &Cached| {
+                let mut new = Cached { key, known: true, rel, stamp: self.stamp, drag: old.drag, twist: old.twist, count: m.count, ..Default::default() };
+                new.normal = a.r.tmul(m.normal);
+                for (p, out) in m.points[..m.count].iter().zip(&mut new.points) {
+                    let half = m.normal * (p.sep * 0.5);
+                    // Corners turn with the body. The round part of a ball doesn't: whatever its spin, it touches
+                    // straight along the push.
+                    let own = |x: &BodyState, at: &Pose, spot: Vec3, out: Vec3| {
+                        let round = out * x.shape.roundness();
+                        at.r.tmul(spot - round - at.p) + x.r.tmul(round)
+                    };
+                    let la = own(a, pa, p.pos - half, m.normal);
+                    // Start from last step's answer for the same point.
+                    let push = mine.iter().flat_map(|o| &o.points[..o.count]).find(|o| (o.0 - la).len2() < 0.0004).map_or(0.0, |o| o.2);
+                    *out = (la, own(b, pb, p.pos + half, -m.normal), push);
+                }
+                new
+            };
+            // Nearly always one patch of contact. Ground can touch on several sides at once.
+            let first = self.cache.len();
+            if same && old.count > 0 {
                 // The pair has barely moved against each other: the same spots are touching.
-                Cached { stamp: self.stamp, pressed: false, ..old }
+                for old in mine {
+                    self.cache.push(Cached { stamp: self.stamp, pressed: false, ..*old });
+                }
+            } else if matches!(a.shape, Shape::Heights(_)) || matches!(b.shape, Shape::Heights(_)) {
+                let ((ground, x), flip) = if matches!(a.shape, Shape::Heights(_)) { ((a, b), false) } else { ((b, a), true) };
+                let (patches, pg, px) = land(ground, x, dt, reach);
+                if patches.count == 0 {
+                    self.cache.push(Cached { key, known: true, rel, stamp: self.stamp, ..unknown });
+                }
+                let mut taken = [false; MOST_SIDES];
+                for m in patches.iter() {
+                    let (m, pa, pb) = if flip { (m.flipped(), &px, &pg) } else { (*m, &pg, &px) };
+                    // Each side of a ditch remembers its own push, and only one side may take it up again.
+                    let n = a.r.tmul(m.normal);
+                    let alike = |i: usize| mine[i].normal.dot(n);
+                    let old = (0..mine.len()).filter(|i| !taken[*i] && mine[*i].count > 0 && alike(*i) > 0.9).max_by(|x, y| alike(*x).total_cmp(&alike(*y)));
+                    let old = old.map(|i| {
+                        taken[i] = true;
+                        &mine[i]
+                    });
+                    self.cache.push(recall(&m, pa, pb, old.unwrap_or(&unknown)));
+                }
             } else {
-                let mut new = Cached { key, known: true, rel, stamp: self.stamp, drag: old.drag, twist: old.twist, ..Default::default() };
                 let mut at = (a.pose(0.0), b.pose(0.0));
                 let mut hit = collide(&a.shape, &at.0, &b.shape, &at.1, 0.01 + reach);
                 // Fast and not touching yet: which way will they meet, if at all?
@@ -594,107 +792,94 @@ impl Physics {
                     };
                     over(a, &at.0, b, &at.1).or_else(|| over(b, &at.1, a, &at.0).map(Manifold::flipped)).unwrap_or(m)
                 });
-                if let Some(m) = hit {
-                    let (pa, pb) = at;
-                    new.count = m.count;
-                    new.normal = a.r.tmul(m.normal);
-                    for (p, out) in m.points[..m.count].iter().zip(&mut new.points) {
-                        let half = m.normal * (p.sep * 0.5);
-                        // Corners turn with the body. The round part of a ball doesn't: whatever its spin, it touches
-                        // straight along the push.
-                        let own = |x: &BodyState, at: &Pose, spot: Vec3, out: Vec3| {
-                            let round = out * x.shape.roundness();
-                            at.r.tmul(spot - round - at.p) + x.r.tmul(round)
-                        };
-                        let la = own(a, &pa, p.pos - half, m.normal);
-                        // Start from last step's answer for the same point.
-                        let push = old.points[..old.count].iter().find(|o| (o.0 - la).len2() < 0.0004).map_or(0.0, |o| o.2);
-                        *out = (la, own(b, &pb, p.pos + half, -m.normal), push);
+                self.cache.push(match hit {
+                    Some(m) => recall(&m, &at.0, &at.1, old),
+                    None => Cached { key, known: true, rel, stamp: self.stamp, drag: old.drag, twist: old.twist, ..unknown },
+                });
+            }
+            for slot in first..self.cache.len() {
+                let new = &self.cache[slot];
+                // Neighbours that aren't pushing and are too far apart to meet this step have nothing to solve.
+                let n = a.r * new.normal;
+                let mut seps = [0.0; 4];
+                let mut near = false;
+                for (p, sep) in new.points[..new.count].iter().zip(&mut seps) {
+                    *sep = (b.pos + b.r * p.1 - a.pos - a.r * p.0).dot(n);
+                    near |= *sep < 0.003 + reach || p.2 > 0.0;
+                }
+                if !near {
+                    continue;
+                }
+                for (id, x, other) in [(ia, a, b), (ib, b, a)] {
+                    if x.asleep && (other.vel.len2() > RESTING * RESTING || other.restless() || other.fresh || other.drives()) && !self.woken.contains(&id) {
+                        self.motion[id as usize].0[0] = lane(x.vel, x.inv_mass);
+                        self.inertia[id as usize] = inertia(x);
+                        self.woken.push(id);
                     }
                 }
-                new
-            };
-            self.cache.push(new);
-            // Neighbours that aren't pushing and are too far apart to meet this step have nothing to solve.
-            let n = a.r * new.normal;
-            let mut seps = [0.0; 4];
-            let mut near = false;
-            for (p, sep) in new.points[..new.count].iter().zip(&mut seps) {
-                *sep = (b.pos + b.r * p.1 - a.pos - a.r * p.0).dot(n);
-                near |= *sep < 0.003 + reach || p.2 > 0.0;
-            }
-            if !near {
-                continue;
-            }
-            for (id, x, other) in [(ia, a, b), (ib, b, a)] {
-                if x.asleep && (other.vel.len2() > RESTING * RESTING || other.keep_awake || other.fresh || other.drives()) && !self.woken.contains(&id) {
-                    self.motion[id as usize].0[0] = lane(x.vel, x.inv_mass);
-                    self.inertia[id as usize] = inertia(x);
-                    self.woken.push(id);
-                }
-            }
 
-            let (over, under) = if n.y > 0.0 { (b, a) } else { (a, b) };
-            self.strained |= n.y.abs() > 0.5 && over.inv_mass > 0.0 && under.inv_mass > over.inv_mass * 30.0;
+                let (over, under) = if n.y > 0.0 { (b, a) } else { (a, b) };
+                self.strained |= n.y.abs() > 0.5 && over.inv_mass > 0.0 && under.inv_mass > over.inv_mass * 30.0;
 
-            // Join a block that doesn't involve either body yet. Things that can't move may appear any number of times.
-            let clash = |k: &Block, id: u32| self.bodies[id as usize].inv_mass > 0.0 && (k.a.contains(&id) || k.b.contains(&id));
-            let found = open[..open_count].iter().position(|&k| !clash(&self.blocks[k], ia) && !clash(&self.blocks[k], ib));
-            let at = found.unwrap_or_else(|| {
-                if open_count == OPEN {
-                    open.copy_within(1.., 0);
+                // Join a block that doesn't involve either body yet. Things that can't move may appear any number of times.
+                let clash = |k: &Block, id: u32| self.bodies[id as usize].inv_mass > 0.0 && (k.a.contains(&id) || k.b.contains(&id));
+                let found = open[..open_count].iter().position(|&k| !clash(&self.blocks[k], ia) && !clash(&self.blocks[k], ib));
+                let at = found.unwrap_or_else(|| {
+                    if open_count == OPEN {
+                        open.copy_within(1.., 0);
+                        open_count -= 1;
+                    }
+                    self.blocks.push(Block { a: [nobody; 4], b: [nobody; 4], ..Default::default() });
+                    open[open_count] = self.blocks.len() - 1;
+                    open_count += 1;
+                    open_count - 1
+                });
+                let k = &mut self.blocks[open[at]];
+                let l = k.lanes;
+                k.lanes += 1;
+                if k.lanes == 4 {
+                    open.copy_within(at + 1..open_count, at);
                     open_count -= 1;
                 }
-                self.blocks.push(Block { a: [nobody; 4], b: [nobody; 4], ..Default::default() });
-                open[open_count] = self.blocks.len() - 1;
-                open_count += 1;
-                open_count - 1
-            });
-            let k = &mut self.blocks[open[at]];
-            let l = k.lanes;
-            k.lanes += 1;
-            if k.lanes == 4 {
-                open.copy_within(at + 1..open_count, at);
-                open_count -= 1;
-            }
 
-            (k.a[l], k.b[l], k.slot[l]) = (ia, ib, self.cache.len() as u32 - 1);
-            k.count = k.count.max(new.count);
-            let t0 = n.any_perp();
-            let t = [t0, n.cross(t0)];
-            k.n.set(l, n);
-            // Each body is pushed at the spot on its own surface. A point halfway between would do when they touch, but
-            // something fast is still far off, and would be spun rather than stopped.
-            let (mut mid_a, mut mid_b) = (Vec3::ZERO, Vec3::ZERO);
-            for (i, p) in new.points[..new.count].iter().enumerate() {
-                let (arm_a, arm_b) = (a.r * p.0, b.r * p.1);
-                mid_a += arm_a;
-                mid_b += arm_b;
-                let r = &mut k.points[i];
-                // The arms sit in `ra` and `rb` until `prepare` turns them into the real thing.
-                r.row.ra.set(l, arm_a);
-                r.row.rb.set(l, arm_b);
-                r.row.impulse.set(l, p.2);
-                r.sep.set(l, seps[i]);
-                r.approach.set(l, ((b.vel + b.ang.cross(arm_b)) - (a.vel + a.ang.cross(arm_a))).dot(n));
+                (k.a[l], k.b[l], k.slot[l]) = (ia, ib, slot as u32);
+                k.count = k.count.max(new.count);
+                let t0 = n.any_perp();
+                let t = [t0, n.cross(t0)];
+                k.n.set(l, n);
+                // Each body is pushed at the spot on its own surface. A point halfway between would do when they touch, but
+                // something fast is still far off, and would be spun rather than stopped.
+                let (mut mid_a, mut mid_b) = (Vec3::ZERO, Vec3::ZERO);
+                for (i, p) in new.points[..new.count].iter().enumerate() {
+                    let (arm_a, arm_b) = (a.r * p.0, b.r * p.1);
+                    mid_a += arm_a;
+                    mid_b += arm_b;
+                    let r = &mut k.points[i];
+                    // The arms sit in `ra` and `rb` until `prepare` turns them into the real thing.
+                    r.row.ra.set(l, arm_a);
+                    r.row.rb.set(l, arm_b);
+                    r.row.impulse.set(l, p.2);
+                    r.sep.set(l, seps[i]);
+                    r.approach.set(l, ((b.vel + b.ang.cross(arm_b)) - (a.vel + a.ang.cross(arm_a))).dot(n));
+                }
+                mid_a *= 1.0 / new.count as f32;
+                mid_b *= 1.0 / new.count as f32;
+                for (i, t) in t.iter().enumerate() {
+                    k.t[i].set(l, *t);
+                    k.tangent[i].ra.set(l, mid_a);
+                    k.tangent[i].rb.set(l, mid_b);
+                    k.tangent[i].impulse.set(l, new.drag.dot(*t));
+                }
+                let spread = new.points[..new.count].iter().map(|p| (a.r * p.0 - mid_a).len()).sum::<f32>() / new.count as f32;
+                let (friction, bounce) = ((a.friction * b.friction).sqrt(), a.restitution.max(b.restitution));
+                k.twist.set(l, new.twist);
+                k.twist_grip.set(l, friction * spread);
+                k.friction.set(l, friction);
+                k.restitution.set(l, bounce);
+                k.bouncy |= bounce > 0.0;
             }
-            mid_a *= 1.0 / new.count as f32;
-            mid_b *= 1.0 / new.count as f32;
-            for (i, t) in t.iter().enumerate() {
-                k.t[i].set(l, *t);
-                k.tangent[i].ra.set(l, mid_a);
-                k.tangent[i].rb.set(l, mid_b);
-                k.tangent[i].impulse.set(l, new.drag.dot(*t));
-            }
-            let spread = new.points[..new.count].iter().map(|p| (a.r * p.0 - mid_a).len()).sum::<f32>() / new.count as f32;
-            let (friction, bounce) = ((a.friction * b.friction).sqrt(), a.restitution.max(b.restitution));
-            k.twist.set(l, new.twist);
-            k.twist_grip.set(l, friction * spread);
-            k.friction.set(l, friction);
-            k.restitution.set(l, bounce);
-            k.bouncy |= bounce > 0.0;
         }
-        for o in olds {
+        for o in &olds[next..] {
             if keep(o, &self.bodies) {
                 self.cache.push(*o);
             }
@@ -706,6 +891,7 @@ impl Physics {
     }
 
     /// Work out how each pair responds to a push, four at a time.
+    #[inline(never)]
     fn prepare(&mut self) {
         let (motion, inertia) = (&self.motion, &self.inertia);
         for k in &mut self.blocks {
@@ -748,6 +934,7 @@ impl Physics {
         }
     }
 
+    #[inline(never)]
     fn solve(&mut self, dt: f32) {
         // Fewer substeps per frame at higher frame rates: what matters is how many there are each second.
         // Holding up something far heavier takes smaller, stiffer steps.
@@ -760,15 +947,29 @@ impl Physics {
         let a2 = h * omega * a1;
         let soft = [omega / a1, a2 / (1.0 + a2), 1.0 / (1.0 + a2)];
         let inv_h = 1.0 / h;
-        let (h4, damp) = (F4::splat(h), F4::splat(1.0 / (1.0 + h * 0.5)));
+        // What each part of the step does to a body on its own, worked out once: gravity to add, how much of its speed and
+        // spin it keeps, and for how long it moves.
+        let mut drift = std::mem::take(&mut self.drift);
+        drift.clear();
+        drift.extend(self.bodies.iter().map(|b| {
+            let time = F4::splat(if b.kind == BodyKind::Static { 0.0 } else { h });
+            if b.inv_mass == 0.0 || b.asleep {
+                return [F4::default(), F4::splat(1.0), F4::splat(1.0), time];
+            }
+            let g = self.gravity * if b.held { 0.0 } else { b.gravity * h };
+            let keep = |drag: f32| 1.0 / (1.0 + h * drag);
+            let k = keep(b.drag);
+            [F4::new([g.x, g.y, g.z, 0.0]), F4::new([k, k, k, 1.0]), F4::splat(keep(b.spin_drag)), time]
+        }));
+        let welded = !self.joints.is_empty();
 
         for _ in 0..substeps as u32 {
-            for (m, b) in self.motion.iter_mut().zip(&self.bodies) {
-                if b.inv_mass > 0.0 && !b.asleep {
-                    let g = self.gravity * (b.gravity * h);
-                    m.0[0] = m.0[0] + F4::new([g.x, g.y, g.z, 0.0]);
-                    m.0[1] = m.0[1] * damp;
-                }
+            for (m, [pull, keep, keep_spin, _]) in self.motion.iter_mut().zip(&drift) {
+                m.0[0] = (m.0[0] + *pull) * *keep;
+                m.0[1] = m.0[1] * *keep_spin;
+            }
+            if welded {
+                self.warm_joints();
             }
             for k in &self.blocks {
                 let mut p = Pair::load(&self.motion, k);
@@ -781,16 +982,24 @@ impl Physics {
                 p.twist(k, k.twist);
                 p.store(&mut self.motion, k);
             }
+            if welded {
+                self.solve_joints();
+            }
             iterate::<true>(&mut self.blocks, &mut self.motion, soft, inv_h);
-            for (m, b) in self.motion.iter_mut().zip(&self.bodies) {
-                if b.kind != BodyKind::Static {
-                    m.0[2] = m.0[2] + m.0[0] * h4;
-                    m.0[3] = m.0[3] + m.0[1] * h4;
-                }
+            for (m, [.., time]) in self.motion.iter_mut().zip(&drift) {
+                m.0[2] = m.0[2] + m.0[0] * *time;
+                m.0[3] = m.0[3] + m.0[1] * *time;
+            }
+            if welded {
+                self.close_joints();
             }
             // Second pass without the push-out spring, so it never adds energy.
             iterate::<false>(&mut self.blocks, &mut self.motion, soft, inv_h);
+            if welded {
+                self.solve_joints();
+            }
             if self.track_outside {
+                self.note_joints_outside();
                 // Each part of a step starts by giving last time's pushes again, so what stands now is what was given.
                 for k in &self.blocks {
                     let push = k.points[..k.count].iter().fold(F4::default(), |t, p| t + p.row.impulse);
@@ -799,6 +1008,8 @@ impl Physics {
                 }
             }
         }
+
+        self.drift = drift;
 
         let zero = F4::default();
         for k in self.blocks.iter_mut().filter(|k| k.bouncy) {
@@ -887,6 +1098,18 @@ impl Physics {
                 }
             }
         }
+        for j in &self.joints {
+            let free = |id: u32| self.bodies[id as usize].kind == BodyKind::Dynamic;
+            if free(j.a) && free(j.b) {
+                let (x, y) = (root(&mut self.islands, j.a), root(&mut self.islands, j.b));
+                self.islands[x as usize] = y;
+            }
+            for (x, y) in [(j.a, j.b), (j.b, j.a)] {
+                if self.bodies[y as usize].drives() {
+                    (self.bodies[x as usize].still, self.bodies[x as usize].fresh) = (0.0, true);
+                }
+            }
+        }
         let mut least = vec![f32::MAX; self.bodies.len()];
         let heavy = self.gravity.len();
         for i in 0..self.bodies.len() {
@@ -903,7 +1126,7 @@ impl Physics {
             // Without gravity, slow isn't the same as resting: leave drifting things alone.
             let limit = if heavy * b.gravity.abs() > 0.01 { RESTING } else { 0.001 };
             // `fresh` here means riding on something that moves.
-            let calm = b.vel.len() + spin < limit && !b.keep_awake && !b.fresh;
+            let calm = b.vel.len() + spin < limit && !b.restless() && !b.fresh;
             b.still = if calm { b.still + dt } else { 0.0 };
             let r = root(&mut self.islands, i as u32) as usize;
             least[r] = least[r].min(b.still);
@@ -971,6 +1194,7 @@ impl Pair {
 }
 
 /// One pass over every contact. `SOFT` adds the gentle push that works overlap out.
+#[inline(never)]
 fn iterate<const SOFT: bool>(blocks: &mut [Block], motion: &mut [Motion], soft: [f32; 3], inv_h: f32) {
     let (zero, one, inv_h, slop) = (F4::default(), F4::splat(1.0), F4::splat(inv_h), F4::splat(SLOP));
     let [rate, scale, ease] = soft.map(F4::splat);
@@ -1037,6 +1261,34 @@ fn note_outside(bodies: &mut [BodyState], k: &Block, push: V4) {
     }
 }
 
+/// Contact between the ground and something that may be flying at it. Follows it down to where it first touches: the slope
+/// under it now need not be the one it lands on.
+#[inline(never)]
+fn land(ground: &BodyState, x: &BodyState, dt: f32, reach: f32) -> (Patches, Pose, Pose) {
+    let Shape::Heights(g) = &ground.shape else { return Default::default() };
+    let now = (ground.pose(0.0), x.pose(0.0));
+    if reach <= 0.01 {
+        return (g.collide(&now.0, &x.shape, &now.1, 0.01 + reach), now.0, now.1);
+    }
+    let speed = reach / dt + 0.8 * x.ang.len() * x.size + 0.1;
+    let look = (0.01 + reach).min(1.0);
+    let (mut t, mut at) = (0.0, now);
+    for _ in 0..24 {
+        let m = g.collide(&at.0, &x.shape, &at.1, look);
+        let gap = if m.count > 0 { m.gap() } else { look };
+        if gap < 0.005 {
+            break;
+        }
+        t += (gap - 0.003) / speed;
+        if t > dt {
+            return (Patches::default(), now.0, now.1);
+        }
+        at = (ground.pose(t), x.pose(t));
+    }
+    // Other corners may land in what is left of the step.
+    (g.collide(&at.0, &x.shape, &at.1, look), at.0, at.1)
+}
+
 /// Follow two bodies through the coming step to where they first touch. Contact found where they are now would block the
 /// whole plane between them, and something flying just past a corner would bounce off thin air.
 /// Each jump is never further than they could close, whichever way they turn.
@@ -1071,6 +1323,27 @@ impl BodyState {
     pub fn wake(&mut self) {
         self.asleep = false;
         self.still = 0.0;
+    }
+    fn restless(&self) -> bool {
+        self.keep_awake || self.held
+    }
+    pub fn is_sensor(&self) -> bool {
+        self.sensor
+    }
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+    pub fn mass(&self) -> f32 {
+        self.mass
+    }
+    /// Work out how hard it is to push and turn, from its kind, mass and shape.
+    fn weigh(&mut self) {
+        self.size = self.shape.world_half(&Mat3::from_quat(Quat::IDENTITY)).max_element();
+        (self.inv_mass, self.inv_inertia_local) = (0.0, Vec3::ZERO);
+        if self.kind == BodyKind::Dynamic {
+            let i = (self.shape.unit_inertia() * self.mass).max(Vec3::splat(1e-12));
+            (self.inv_mass, self.inv_inertia_local) = (1.0 / self.mass, vec3(1.0 / i.x, 1.0 / i.y, 1.0 / i.z));
+        }
     }
     /// A kinematic body on the move.
     fn drives(&self) -> bool {

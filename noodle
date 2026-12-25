@@ -17,7 +17,7 @@ die() { echo "noodle: $*" >&2; exit 1; }
 # Sets game (its name), dir (its folder) and out (where the built page goes).
 need_game() {
   [[ -n "${1:-}" ]] || die "which game? One of: $(ls "$ROOT/games" | tr '\n' ' ')or the path of a game's folder"
-  if [[ "$1" != */* && -d "$ROOT/games/$1" ]]; then dir="$ROOT/games/$1"
+  if [[ "$1" != */* && "$1" != .* && -d "$ROOT/games/$1" ]]; then dir="$ROOT/games/$1"
   elif [[ -f "$1/Cargo.toml" ]]; then dir="$(cd "$1" && pwd -P)"
   else die "no game '$1'. Give one of: $(ls "$ROOT/games" | tr '\n' ' ')or the path of a game's folder"; fi
   game="$(sed -n 's/^name *= *"\(.*\)".*/\1/p' "$dir/Cargo.toml" | head -1)"
