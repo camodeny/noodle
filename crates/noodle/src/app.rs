@@ -129,7 +129,7 @@ impl Engine {
     pub fn loaded(&self) -> bool {
         self.assets.loaded() && host::waiting() == 0
     }
-    fn asset(&mut self, path: &str, data: &[u8]) {
+    pub(crate) fn asset(&mut self, path: &str, data: &[u8]) {
         if self.scene.as_deref() == Some(path) {
             match scene::build(self, &String::from_utf8_lossy(data)) {
                 Ok(n) => info!("scene {path}: {n} entities"),

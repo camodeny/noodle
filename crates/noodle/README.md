@@ -272,7 +272,7 @@ menu. Set `engine.input.take_mouse` to steer something else with the mouse: the 
 ## Testing a game
 
 `trial::Trial` plays a game natively in `cargo test`, without a browser: set `head` and `hands`, `run` for some seconds, then look
-at `engine()` and `game()`. Everything runs but the drawing; files and pictures never arrive.
+at `engine()` and `game()`. Everything runs but the drawing. Files arrive when the test `give`s them; pictures never do.
 
 ## Not here yet
 

@@ -1,5 +1,5 @@
 //! Playing a game without a browser, for its own tests: put the head and hands somewhere, press things, run frames and look
-//! at what happened. Everything runs but the drawing, and pictures and files never arrive.
+//! at what happened. Everything runs but the drawing. Files arrive when the test gives them.
 //!
 //! ```ignore
 //! let mut t = Trial::<MyGame>::new();
@@ -94,6 +94,10 @@ impl<G: Game> Trial<G> {
     pub fn game(&self) -> RefMut<'_, G> {
         self.game.borrow_mut()
     }
+    /// Have a file arrive, as if from the game's assets: `t.give("models/village.glb", &std::fs::read(..).unwrap())`.
+    pub fn give(&mut self, path: &str, data: &[u8]) {
+        self.runtime.engine.asset(path, data);
+    }
     /// One frame.
     pub fn step(&mut self) {
         let f = &mut self.runtime.frame;
@@ -140,6 +144,7 @@ mod tests {
             let lift = e.world.spawn((Transform::xyz(0.0, -0.1, 0.0),));
             e.attach_body(lift, &Body::kinematic(Shape::cuboid(vec3(2.0, 0.2, 2.0))));
             e.player.on_foot = true;
+            e.assets.load("words.txt");
             Lift(lift, Vec3::ZERO, Vec3::ZERO)
         }
         fn update(&mut self, e: &mut Engine) {
@@ -159,6 +164,9 @@ mod tests {
     fn a_game_can_be_played_in_a_test() {
         let mut t = Trial::<Lift>::new();
         t.run(0.5);
+        assert!(t.engine().assets.get("words.txt").is_none());
+        t.give("words.txt", b"hello");
+        assert_eq!(t.engine().assets.get("words.txt"), Some(&b"hello"[..]));
         assert!(t.engine().player.grounded && t.engine().input.rig.pos.y.abs() < 0.01);
         t.hands[1].trigger = 1.0;
         t.run(1.0);
