@@ -21,7 +21,7 @@ export function lanAddress(interfaces = networkInterfaces()) {
 export function credentials(root, host) {
   if (!isIPv4(host) || host === '0.0.0.0') throw new Error('Use a specific local IPv4 address with --https.');
   // Keep the key outside dist/ and reuse it while the LAN address stays the same.
-  const dir = path.join(root, 'target', 'forge-tls', host);
+  const dir = path.join(root, 'target', 'noodle-tls', host);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const key = path.join(dir, 'key.pem');
   const cert = path.join(dir, 'cert.pem');
@@ -33,7 +33,7 @@ prompt = no
 distinguished_name = subject
 x509_extensions = server
 [subject]
-CN = Forge local development
+CN = Noodle local development
 [server]
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment

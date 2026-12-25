@@ -1,8 +1,0 @@
-[package]
-name = "anvil"
-edition.workspace = true
-version.workspace = true
-license.workspace = true
-
-# No dependencies, on purpose. Everything from math to physics lives in this crate.
-[dependencies]

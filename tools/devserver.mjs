@@ -6,7 +6,7 @@
 //
 // - games/<game>/assets/**   -> copied to dist, page re-fetches just that asset (`asset` event)
 // - crates/**, games/<game>/src/**, Cargo files -> wasm rebuilt into game.v<N>.wasm, page hot-swaps it (`code`)
-// - web/anvil/**                   -> engine runtime changed, page must reload (`page`)
+// - web/noodle/**                   -> engine runtime changed, page must reload (`page`)
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -36,14 +36,14 @@ const DIST = path.join(ROOT, 'dist', game);
 const ASSETS = path.join(ROOT, 'games', game, 'assets');
 const env = { ...process.env, PATH: `${process.env.HOME}/.cargo/bin:${process.env.PATH}` };
 
-const WEB = path.join(ROOT, 'web', 'anvil');
+const WEB = path.join(ROOT, 'web', 'noodle');
 let current = { url: './game.wasm', version: 0 };
 const clients = new Set();
 const send = (event, data) => {
   const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of clients) res.write(msg);
 };
-const log = (...a) => console.log(`[forge dev ${new Date().toLocaleTimeString()}]`, ...a);
+const log = (...a) => console.log(`[noodle dev ${new Date().toLocaleTimeString()}]`, ...a);
 
 // ---- static server ------------------------------------------------------------
 const MIME = {
@@ -61,7 +61,7 @@ server.on('request', (req, res) => {
     } catch {
       return res.writeHead(400).end();
     }
-    if (live && pathname === '/__forge/xr' && req.method === 'POST') {
+    if (live && pathname === '/__noodle/xr' && req.method === 'POST') {
       if (req.headers.origin !== `https://${req.headers.host}` && req.headers.origin !== `http://${req.headers.host}`) return res.writeHead(403).end();
       let message = '';
       req.setEncoding('utf8');
@@ -72,14 +72,14 @@ server.on('request', (req, res) => {
       });
       return;
     }
-    if (live && pathname === '/__forge/events') {
+    if (live && pathname === '/__noodle/events') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
       res.write(': connected\n\n');
       clients.add(res);
       req.on('close', () => clients.delete(res));
       return;
     }
-    if (live && pathname === '/__forge/dev.json') {
+    if (live && pathname === '/__noodle/dev.json') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end(JSON.stringify(current));
     }
@@ -112,7 +112,7 @@ setInterval(() => { for (const res of clients) res.write(': ping\n\n'); }, 15000
 
 // ---- rebuilds -------------------------------------------------------------------
 const build = () => run('cargo', ['build', '-p', game, '--lib', '--target', 'wasm32-unknown-unknown', '--profile', 'web',
-  '--target-dir', 'target/anvil', '--message-format=short'], { RUSTFLAGS: '-Ctarget-feature=+simd128,+bulk-memory' });
+  '--target-dir', 'target/noodle', '--message-format=short'], { RUSTFLAGS: '-Ctarget-feature=+simd128,+bulk-memory' });
 const run = (cmd, argv, extra = {}) =>
   new Promise((resolve) => {
     const p = spawn(cmd, argv, { cwd: ROOT, env: { ...env, ...extra } });
@@ -137,7 +137,7 @@ async function rebuild() {
     send('build-error', { message: errors || cargo.out.slice(-2000) });
   } else {
     const version = current.version + 1;
-    fs.copyFileSync(path.join(ROOT, 'target/anvil/wasm32-unknown-unknown/web', `${game}.wasm`), path.join(DIST, `game.v${version}.wasm`));
+    fs.copyFileSync(path.join(ROOT, 'target/noodle/wasm32-unknown-unknown/web', `${game}.wasm`), path.join(DIST, `game.v${version}.wasm`));
     fs.rmSync(path.join(DIST, `game.v${version - 2}.wasm`), { force: true });
     current = { url: `./game.v${version}.wasm`, version };
     log(`built v${version} in ${((Date.now() - t0) / 1000).toFixed(1)}s -> hot-swapping ${clients.size} page(s)`);
@@ -178,7 +178,7 @@ if (fs.existsSync(ASSETS)) {
   });
 }
 const codeChanged = debounce(rebuild, 250);
-for (const dir of [path.join(ROOT, 'crates', 'anvil'), path.join(ROOT, 'games', game, 'src')]) {
+for (const dir of [path.join(ROOT, 'crates', 'noodle'), path.join(ROOT, 'games', game, 'src')]) {
   fs.watch(dir, { recursive: true }, (_, f) => {
     if (!ignore(f) && /\.(rs|toml|vert|frag|glsl)$/.test(f)) codeChanged();
   });

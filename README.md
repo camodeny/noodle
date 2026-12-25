@@ -1,11 +1,11 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.svg" width="96" height="96" alt="A bowl of noodles">
 
-# Anvil
+# Noodle
 
 A VR engine for the browser, written from scratch in Rust. No Bevy, no three.js, no dependencies at all: the renderer,
-physics, entities, input and live updates are all in [`crates/anvil`](crates/anvil/README.md).
+physics, entities, input and live updates are all in [`crates/noodle`](crates/noodle/README.md).
 
-![Billiards in Anvil, with a scoreboard that checks the physics](assets/anvil-billiards.png)
+![Billiards in Noodle, with a scoreboard that checks the physics](assets/noodle-billiards.png)
 
 Built for the Quest browser: both eyes are drawn at once, physics runs in SIMD, and a game is a download of about
 150 KB. It has only been tested on a Mac with an emulated headset so far, not on a real Quest.
@@ -15,9 +15,9 @@ Built for the Quest browser: both eyes are drawn at once, physics runs in SIMD, 
 You need [Rust](https://rustup.rs) and [Node.js](https://nodejs.org).
 
 ```sh
-./forge web anvil_sandbox          # grab, throw, teleport, shoot
-./forge web anvil_billiards        # pool; the scoreboard goes red if the physics makes or loses momentum
-./forge web anvil_bench            # stress tests: add ?bench to the address
+./noodle web noodle_sandbox          # grab, throw, teleport, shoot
+./noodle web noodle_billiards        # pool; the scoreboard goes red if the physics makes or loses momentum
+./noodle web noodle_bench            # stress tests: add ?bench to the address
 ```
 
 Open http://localhost:8080. Without a headset you get a desktop simulator; add `?emulate` for a pretend Quest 3.
@@ -41,14 +41,14 @@ an address and `--port` to change the port.
 ## Make a game
 
 ```sh
-./forge new mygame
-./forge web mygame
+./noodle new mygame
+./noodle web mygame
 ```
 
 ```rust
-use anvil::prelude::*;
+use noodle::prelude::*;
 
-anvil::game!(MyGame);
+noodle::game!(MyGame);
 
 struct MyGame;
 
@@ -69,24 +69,24 @@ impl Game for MyGame {
 }
 ```
 
-Leave `./forge web` running while you work. Saving Rust, a shader or a level changes the running game, even inside VR:
+Leave `./noodle web` running while you work. Saving Rust, a shader or a level changes the running game, even inside VR:
 you stay where you are and things keep moving. If a build fails or the game crashes, VR stays open until you save a fix.
 
-`./forge build-web mygame` makes `dist/mygame`, a folder any web host can serve.
+`./noodle build-web mygame` makes `dist/mygame`, a folder any web host can serve.
 
 ## What it can't do yet
 
 Textures, glTF models, see-through materials, animation, joints and native builds. The
-[engine's README](crates/anvil/README.md) has the full list, how it works, and measured limits.
+[engine's README](crates/noodle/README.md) has the full list, how it works, and measured limits.
 
 ## Layout
 
 ```
-crates/anvil/      the engine
+crates/noodle/      the engine
 games/             sandbox, billiards, stress tests
-web/anvil/         the page: WebGL, WebXR, sound, live updates
+web/noodle/         the page: WebGL, WebXR, sound, live updates
 tools/             dev server, browser tests
-forge              the command line tool
+noodle              the command line tool
 ```
 
 ## License

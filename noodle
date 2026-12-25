@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# The Noodle command line. Usage: ./noodle <command> [game] [flags]
+#
+#   web <game> [--https] [--release] [--port N] [--host IP]   Build and serve with live updates (--release: without)
+#   build-web <game>                                          Build into dist/<game>, a folder any web host can serve
+#   new <name>                                                Start a new game in games/<name>
+#   check                                                     Type-check everything and run the engine's tests
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export PATH="$HOME/.cargo/bin:$PATH"
+cmd="${1:-help}"; shift || true
+
+die() { echo "noodle: $*" >&2; exit 1; }
+need_game() { [[ -n "${1:-}" && -d "$ROOT/games/$1" ]] || die "unknown game '${1:-}'. Games: $(ls "$ROOT/games" | tr '\n' ' ')"; }
+
+# About 3% faster. -g keeps function names for the profiler. Install with `brew install binaryen`.
+optimize_wasm() {
+  if command -v wasm-opt >/dev/null; then
+    echo "==> wasm-opt -O3"
+    wasm-opt -O3 -g --enable-simd --enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext \
+      --enable-mutable-globals --enable-reference-types --enable-multivalue -o "$1" "$1"
+  else
+    echo "==> wasm-opt not found, skipping (brew install binaryen): the build runs about 3% slower without it"
+  fi
+}
+
+# Games compile straight to one .wasm file: no bindgen step.
+build_web() {
+  local game="$1" out="$ROOT/dist/$1"
+  if command -v rustup >/dev/null; then
+    rustup target list --installed | grep -q wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
+  fi
+  (cd "$ROOT" && RUSTFLAGS="-Ctarget-feature=+simd128,+bulk-memory" cargo build -p "$game" --lib \
+    --target wasm32-unknown-unknown --profile web --target-dir target/noodle)
+  rm -rf "$out"; mkdir -p "$out"
+  cp "$ROOT/target/noodle/wasm32-unknown-unknown/web/$game.wasm" "$out/game.wasm"
+  optimize_wasm "$out/game.wasm"
+  cp "$ROOT/web/noodle/"* "$out/"
+  [[ -d "$ROOT/games/$game/assets" ]] && cp -R "$ROOT/games/$game/assets" "$out/assets"
+  sed -i.bak "s#<title>Noodle</title>#<title>$game · Noodle</title>#" "$out/index.html" && rm "$out/index.html.bak"
+  echo "==> built $out ($(($(wc -c < "$out/game.wasm") / 1024)) KB wasm, $(($(gzip -c "$out/game.wasm" | wc -c) / 1024)) KB gzipped)"
+}
+
+case "$cmd" in
+  web)
+    need_game "${1:-}"; game="$1"; shift
+    command -v node >/dev/null || die "the dev server needs Node.js"
+    [[ " $* " != *" --https "* ]] || command -v openssl >/dev/null || die "--https requires OpenSSL"
+    build_web "$game"
+    exec node "$ROOT/tools/devserver.mjs" "$game" "$@"
+    ;;
+  build-web)
+    need_game "${1:-}"; build_web "$1" ;;
+  new)
+    name="${1:-}"; [[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || die "game name must be snake_case"
+    [[ -e "$ROOT/games/$name" ]] && die "games/$name exists"
+    mkdir -p "$ROOT/games/$name/src" "$ROOT/games/$name/assets"
+    sed "s/^name = .*/name = \"$name\"/" "$ROOT/games/noodle_sandbox/Cargo.toml" > "$ROOT/games/$name/Cargo.toml"
+    cat > "$ROOT/games/$name/src/lib.rs" <<RS
+use noodle::prelude::*;
+
+noodle::game!(MyGame);
+
+struct MyGame;
+
+impl Game for MyGame {
+    fn new(engine: &mut Engine) -> Self {
+        engine.load_scene("main.scene.ron");
+        MyGame
+    }
+
+    /// Runs every frame, just before physics.
+    fn update(&mut self, engine: &mut Engine) {
+        for event in engine.events.clone() {
+            if let Event::Grabbed { side, .. } = event {
+                engine.haptic(side, 0.5, 0.05);
+            }
+        }
+    }
+}
+RS
+    cat > "$ROOT/games/$name/assets/main.scene.ron" <<RON
+(
+  clear_color: (0.5, 0.7, 0.9),
+  spawn: (0, 0, 1),
+  entities: [
+    (name: "sun", light: Sun(illuminance: 9000, shadows: true), rot: (-50, 30, 0)),
+    (name: "floor", shape: Box((20, 0.2, 20)), pos: (0, -0.1, 0), color: (0.35, 0.4, 0.38), body: Static),
+    (name: "cube", shape: Box((0.2, 0.2, 0.2)), pos: (0, 1, -0.5), color: (0.9, 0.4, 0.2), body: Dynamic, grabbable: true),
+  ],
+)
+RON
+    echo "==> created games/$name. Try: ./noodle web $name"
+    ;;
+  check)
+    cd "$ROOT" && RUSTFLAGS="-Ctarget-feature=+simd128,+bulk-memory" cargo check --workspace --target wasm32-unknown-unknown --target-dir target/noodle && cargo test -p noodle ;;
+  *)
+    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

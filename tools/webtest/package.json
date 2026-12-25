@@ -1,7 +1,7 @@
 {
-  "name": "anvil-webtest",
+  "name": "noodle-webtest",
   "private": true,
   "type": "module",
-  "description": "Tests for Anvil web builds in headless Chrome, flat and in an emulated headset.",
+  "description": "Tests for Noodle web builds in headless Chrome, flat and in an emulated headset.",
   "dependencies": { "puppeteer-core": "^24.0.0" }
 }
