@@ -25,6 +25,8 @@ pub mod scenery;
 pub mod shape;
 pub mod simd;
 pub mod texture;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod trial;
 
 pub mod prelude {
     pub use crate::app::*;

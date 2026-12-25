@@ -21,7 +21,7 @@ node noodle-live-paint.mjs        # edits pictures, looks and models while the g
    block, so the engine has a single input path.
 2. Walking and turning, then grabbing and clicking, then your game's `update`.
 3. Physics takes one step locked to the display rate, so there is no interpolation and no added latency. Then the player
-   stands, falls or rides, on where things now are.
+   stands, falls or rides, on where things now are, and your game's `after_physics` (optional) draws what goes with their hands.
 4. One forward pass draws both eyes with the same draw calls.
 
 ## Why it's quick
@@ -268,6 +268,11 @@ On the desktop, the mouse looks and is trigger (left) and grip (right), the whee
 float, arrow keys look, E and R (or B) are A and B, F and G are X and Y, Z and X are the left trigger and grip, and Tab is
 menu. Set `engine.input.take_mouse` to steer something else with the mouse: the view and the hand hold still, and
 `engine.input.mouse` has its movement and wheel.
+
+## Testing a game
+
+`trial::Trial` plays a game natively in `cargo test`, without a browser: set `head` and `hands`, `run` for some seconds, then look
+at `engine()` and `game()`. Everything runs but the drawing; files and pictures never arrive.
 
 ## Not here yet
 

@@ -18,6 +18,9 @@ pub trait Game: 'static {
     where
         Self: Sized;
     fn update(&mut self, engine: &mut Engine);
+    /// Every frame after physics, when the player and everything else is where it will be drawn. Draw what goes with the
+    /// hands and head here (`Renderer::paint`, `stroke`), or it trails behind on a moving platform.
+    fn after_physics(&mut self, _engine: &mut Engine) {}
 }
 
 /// Component: free-form label from the scene file.
@@ -87,7 +90,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    fn new() -> Engine {
+    pub(crate) fn new() -> Engine {
         Engine {
             world: World::default(),
             physics: Physics::default(),
@@ -313,14 +316,14 @@ impl Engine {
 /// `[64..]` two hands of 32 (tracked, grip 7, aim 7, trigger, squeeze, stick x/y, stick click, A/X, B/Y, menu),
 /// `[88..91]` mouse movement and wheel on the desktop, and `[91]`, written by the engine: 1 while the game has the mouse.
 pub const FRAME: usize = 128;
-const VIEWS: usize = 8;
-const HEAD: usize = 56;
-const HANDS: usize = 64;
-const MOUSE: usize = 88;
+pub(crate) const VIEWS: usize = 8;
+pub(crate) const HEAD: usize = 56;
+pub(crate) const HANDS: usize = 64;
+pub(crate) const MOUSE: usize = 88;
 
 pub struct Runtime {
     pub frame: [f32; FRAME],
-    engine: Engine,
+    pub(crate) engine: Engine,
     game: Box<dyn Game>,
     last: f64,
     stats: [f32; 10],
@@ -332,6 +335,9 @@ impl Runtime {
         std::panic::set_hook(Box::new(|p| host::log_str(1, &p.to_string())));
         let mut engine = Engine::new();
         let game = Box::new(G::new(&mut engine));
+        Runtime::with(engine, game)
+    }
+    pub(crate) fn with(engine: Engine, game: Box<dyn Game>) -> Runtime {
         Runtime { frame: [0.0; FRAME], engine, game, last: 0.0, stats: [0.0; 10], blob: Vec::new() }
     }
 
@@ -357,6 +363,7 @@ impl Runtime {
         let t0 = host::now();
         e.step_physics();
         let t1 = host::now();
+        self.game.after_physics(e);
         e.particles.update(e.dt);
         let t2 = host::now();
         e.draw_hands();
