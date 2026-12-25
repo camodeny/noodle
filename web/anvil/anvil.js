@@ -3,7 +3,7 @@
 // The game is a plain .wasm file. It calls the functions in `createHost` and we call its `anvil_*` exports. Each frame
 // we write poses and buttons into one float block (layout: crates/anvil/src/app.rs) and call `anvil_frame`.
 
-const VIEWS = 8, HEAD = 56, HANDS = 64;
+const VIEWS = 8, HEAD = 56, HANDS = 64, MOUSE = 88;
 
 export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUrl, dev = false, xrScale = 1, maxHz = 120, mvTest = false }) {
   const gl = canvas.getContext('webgl2', {
@@ -214,9 +214,9 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
 
   // ---- desktop simulator ----------------------------------------------------------------------------------------
   // Mouse and keyboard produce the same head, hands and buttons a headset would.
-  const sim = { yaw: 0, pitch: 0, reach: 0.45, keys: new Set(), mouse: [false, false, false] };
+  const sim = { yaw: 0, pitch: 0, reach: 0.45, keys: new Set(), mouse: [false, false, false], moved: [0, 0, 0], taken: false, last: 0 };
   window.addEventListener('keydown', (e) => {
-    if (['Space', 'Tab', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
+    if (['Space', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
     sim.keys.add(e.code);
   });
   window.addEventListener('keyup', (e) => sim.keys.delete(e.code));
@@ -229,12 +229,14 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
   window.addEventListener('mouseup', (e) => { sim.mouse[e.button] = false; });
   window.addEventListener('mousemove', (e) => {
     if (document.pointerLockElement !== canvas) return;
-    sim.yaw -= e.movementX * 0.0025;
-    sim.pitch = Math.max(-1.54, Math.min(1.54, sim.pitch - e.movementY * 0.0025));
+    sim.moved[0] += e.movementX; sim.moved[1] += e.movementY;
+    if (!sim.taken) look(e.movementX * 0.0025, e.movementY * 0.0025);
   });
+  const look = (right, down) => { sim.yaw -= right; sim.pitch = Math.max(-1.54, Math.min(1.54, sim.pitch - down)); };
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
-    sim.reach = Math.max(0.2, Math.min(1.5, sim.reach - Math.sign(e.deltaY) * 0.05));
+    sim.moved[2] -= Math.sign(e.deltaY);
+    if (!sim.taken) sim.reach = Math.max(0.2, Math.min(1.5, sim.reach - Math.sign(e.deltaY) * 0.05));
   }, { passive: false });
   document.addEventListener('pointerlockchange', () => {
     const locked = document.pointerLockElement === canvas;
@@ -242,7 +244,15 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
     ui.crosshair?.classList.toggle('hidden', !locked);
   });
 
-  function simulate(d) {
+  function simulate(d, now) {
+    const key = (k) => (sim.keys.has(k) ? 1 : 0);
+    const dt = Math.min(0.05, (now - sim.last) / 1000);
+    sim.last = now;
+    look((key('ArrowRight') - key('ArrowLeft')) * 1.8 * dt, (key('ArrowDown') - key('ArrowUp')) * 1.2 * dt);
+    // The game may want the mouse to itself: it is always told what the mouse did, and says when to leave the head alone.
+    sim.taken = d[MOUSE + 3] > 0;
+    d.set(sim.moved, MOUSE);
+    sim.moved.fill(0);
     const cy = Math.cos(sim.yaw / 2), sy = Math.sin(sim.yaw / 2), cp = Math.cos(sim.pitch / 2), sp = Math.sin(sim.pitch / 2);
     const q = [cy * sp, sy * cp, -sy * sp, cy * cp], head = [0, 1.6, 0];
     const at = ([x, y, z]) => {
@@ -250,7 +260,6 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
       const tx = 2 * (b * z - c * y), ty = 2 * (c * x - a * z), tz = 2 * (a * y - b * x);
       return [head[0] + x + w * tx + b * tz - c * ty, head[1] + y + w * ty + c * tx - a * tz, head[2] + z + w * tz + a * ty - b * tx];
     };
-    const key = (k) => (sim.keys.has(k) ? 1 : 0);
     d[1] = 1;
     d[2] = key('Space') - key('ControlLeft');
     d.set([...head, ...q], HEAD);
@@ -270,7 +279,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
       [key('KeyZ'), key('KeyX'), (lx / l) * run, (ly / l) * run, 0, key('KeyF'), key('KeyG'), key('Tab')]);
     // The right ray leaves from the eye, so the crosshair aims it. Q/C snap-turn, T aims a teleport.
     hand(HANDS + 32, [0.18, -0.22, -sim.reach], [0, 0, 0],
-      [sim.mouse[0] ? 1 : 0, sim.mouse[2] ? 1 : 0, key('KeyC') - key('KeyQ'), key('KeyT'), 0, key('KeyE'), key('KeyR'), 0]);
+      [sim.mouse[0] ? 1 : 0, sim.mouse[2] ? 1 : 0, key('KeyC') - key('KeyQ'), key('KeyT'), 0, key('KeyE'), key('KeyR') || key('KeyB'), 0]);
   }
 
   // ---- frames ---------------------------------------------------------------------------------------------------
@@ -320,7 +329,7 @@ export async function startAnvil({ canvas, ui = {}, assets = './assets/', wasmUr
     } else {
       Object.assign(target, { kind: 'canvas', fb: null, viewports: [{ x: 0, y: 0, width, height }], width, height, multiview: false });
     }
-    simulate(d);
+    simulate(d, now);
     d[3] = target.multiview ? 1 : 0;
     runFrame(now);
     mvDebug?.present(width, height);

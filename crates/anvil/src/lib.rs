@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod ecs;
+pub mod heights;
 pub mod host;
 pub mod input;
 pub mod interact;
@@ -11,6 +12,7 @@ pub mod math;
 pub mod mesh;
 pub mod particles;
 pub mod physics;
+pub mod player;
 pub mod render;
 pub mod ron;
 pub mod scene;
@@ -24,6 +26,7 @@ pub mod prelude {
     pub use crate::mesh::Mesh;
     pub use crate::particles::*;
     pub use crate::physics::*;
+    pub use crate::player::*;
     pub use crate::render::*;
     pub use crate::shape::Shape;
     pub use crate::{error, info};
@@ -31,3 +34,5 @@ pub mod prelude {
 
 #[cfg(test)]
 mod torture;
+#[cfg(test)]
+mod torture_changes;

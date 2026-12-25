@@ -1,6 +1,7 @@
 //! A player (and a level designer) doing things they shouldn't. See `torture.rs`.
 
 use super::*;
+use crate::shape::Shape;
 
 struct Empty;
 impl Game for Empty {
@@ -320,4 +321,185 @@ fn monkey_with_a_headset() {
     let stuck = g.r.engine.physics.bodies.iter().filter(|b| b.gravity == 0.0).count();
     println!("fastest thing {worst:.0} m/s; {stuck} weightless; {} bodies; player at {:?}", g.r.engine.physics.count().0, g.r.engine.input.rig.pos);
     assert!(g.r.engine.input.rig.pos.is_finite());
+}
+
+// ---- standing, falling and riding ---------------------------------------------------------------------------------
+
+/// A player on foot with a 2 m platform beside them that `Physics::move_to` can fly.
+fn on_foot() -> (Play, BodyId) {
+    let mut g = Play::new(SCENE);
+    g.r.engine.player.on_foot = true;
+    let p = g.r.engine.physics.add(&Body::kinematic(Shape::cuboid(vec3(2.0, 0.2, 2.0))), vec3(5.0, 0.1, 5.0), Quat::IDENTITY, None);
+    (g, p)
+}
+
+
+#[test]
+fn falls_leaps_and_lands() {
+    let (mut g, _) = on_foot();
+    g.r.engine.input.rig.pos = vec3(4.0, 5.0, 0.0);
+    g.go(10);
+    assert!(!g.r.engine.player.grounded && g.r.engine.input.rig.pos.y < 5.0);
+    g.go(120);
+    assert!(g.r.engine.player.grounded && g.r.engine.input.rig.pos.y.abs() < 1e-3);
+    g.r.engine.player.leap(2.5);
+    let mut top = 0.0f32;
+    for _ in 0..150 {
+        g.go(1);
+        top = top.max(g.r.engine.input.rig.pos.y);
+    }
+    println!("leapt {top:.2} m of 2.5");
+    assert!((top - 2.5).abs() < 0.05 && g.r.engine.player.grounded);
+    // Glide onto the shelf, 0.95 m up; the feet land there, wherever the head is in the room.
+    g.r.frame[HEAD] = 0.6;
+    g.go(1);
+    g.r.engine.player.glide_to(vec3(1.0, 0.97, 0.2), 0.5);
+    g.go(20);
+    assert!(g.r.engine.player.gliding());
+    g.go(60);
+    let feet = g.r.engine.feet();
+    println!("glided to {feet:?}");
+    assert!(feet.distance(vec3(1.0, 0.95, 0.2)) < 0.01 && g.r.engine.player.grounded);
+}
+
+/// Fly a platform through a loop with somebody standing off its middle and holding something: neither may drift, and the
+/// held thing must stay in the hand.
+#[test]
+fn riding_a_platform() {
+    let (mut g, lift) = on_foot();
+    g.r.engine.input.rig.pos = vec3(5.6, 0.2, 5.3);
+    g.r.engine.physics.teleport(1, vec3(5.6, 1.2, 4.9), Quat::IDENTITY);
+    let hand = vec3(0.0, 1.0, -0.4);
+    g.hand(Side::Right, hand, 0.0);
+    g.go(1);
+    g.hand(Side::Right, hand, 1.0);
+    g.go(20);
+    assert!(g.r.engine.held(Side::Right).is_some() && g.r.engine.player.standing_on == Some(lift));
+    let (mut slid, mut lag, mut top) = (0.0f32, 0.0f32, 0.0f32);
+    let spot = |g: &Play| {
+        let b = g.r.engine.physics.body(lift);
+        Transform::new(b.pos, b.rot).relative(&Transform::at(g.r.engine.feet())).pos
+    };
+    let start = spot(&g);
+    for i in 0..540 {
+        let t = i as f32 / 90.0;
+        let t = t - 1.0 + (-t).exp();
+        let to = vec3(5.0 + (t * 1.1).sin() * 3.0, 0.1 + (1.0 - (t * 0.9).cos()) * 2.0, 5.0 + 3.0 * (1.0 - (t * 1.1).cos()));
+        g.r.engine.physics.move_to(lift, to, Quat::rot_y(t * 0.5));
+        g.go(1);
+        slid = slid.max(spot(&g).distance(start));
+        lag = lag.max(g.body("a").pos.distance(g.r.engine.input.hands[1].grip.pos));
+        top = top.max(g.r.engine.input.rig.pos.y);
+        assert_eq!(g.r.engine.player.standing_on, Some(lift), "fell off at {i}");
+    }
+    println!("feet slid {:.1} mm, rode up to {top:.1} m, held thing strayed {:.1} mm", slid * 1000.0, lag * 1000.0);
+    assert!(slid < 0.02 && top > 3.9 && lag < 0.03);
+    // Let go: it flies on with the platform's speed.
+    let v = g.r.engine.physics.body(lift).vel;
+    g.hand(Side::Right, hand, 0.0);
+    g.go(1);
+    let got = g.body("a").vel;
+    println!("platform at {v:?}, let go at {got:?}");
+    // The platform turns too, which adds a little out where the player stands.
+    assert!(got.flat().distance(v.flat()) < 0.4);
+}
+
+/// A platform that follows the player's feet must not run away with them.
+#[test]
+fn a_platform_that_follows_you() {
+    let (mut g, lift) = on_foot();
+    g.r.engine.physics.body_mut(lift).footing = Footing::Holds;
+    // Walk forward for two seconds, then stand still for two, while the platform rises.
+    for i in 0..360 {
+        g.r.frame[HANDS] = 1.0;
+        g.r.frame[HANDS + 18] = (i < 180) as u32 as f32;
+        let feet = g.r.engine.feet();
+        let up = (i as f32 * 0.01).min(2.0);
+        g.r.engine.physics.move_to(lift, vec3(feet.x, up - 0.1, feet.z), Quat::IDENTITY);
+        g.go(1);
+    }
+    let at = g.r.engine.input.rig.pos;
+    println!("walked to {at:?}");
+    assert!((at.z - (1.0 - 5.0)).abs() < 0.1 && at.x.abs() < 1e-3 && (at.y - 2.0).abs() < 0.03 && g.r.engine.player.grounded);
+}
+
+/// Down a slope and up a step on foot, without leaving the ground.
+#[test]
+fn walking_over_ground() {
+    let mut g = Play::new("(spawn: (0, 0, 5), entities: [(name: \"step\", shape: Box((4, 0.3, 1)), pos: (0, -1, -5.2), body: Static)])");
+    g.r.engine.player.on_foot = true;
+    let slope: Vec<f32> = (0..21 * 21).map(|k| ((k / 21) as f32 - 10.0) * 0.3 * ((k / 21) as f32 > 6.0) as u32 as f32).collect();
+    g.r.engine.physics.add(&Body::fixed(Shape::heights(slope, 21, 1.0)), Vec3::ZERO, Quat::IDENTITY, None);
+    g.r.engine.input.rig.pos.y = 1.5;
+    g.go(5);
+    let mut air = 0;
+    for _ in 0..180 {
+        g.r.frame[HANDS] = 1.0;
+        g.r.frame[HANDS + 18] = 1.0;
+        g.go(1);
+        air += !g.r.engine.player.grounded as u32;
+        assert!(g.r.engine.player.velocity.y.abs() < 1.5);
+    }
+    println!("off the ground for {air} of 180 frames, ended at {:?}", g.r.engine.input.rig.pos);
+    assert!(air == 0 && g.r.engine.input.rig.pos.z < 0.5);
+}
+
+/// Games can keep a hand from grabbing, see through sensors, and take the mouse.
+#[test]
+fn hands_and_mouse_on_loan() {
+    let mut g = Play::new(SCENE);
+    let at = vec3(0.0, 1.0, -1.0);
+    g.r.engine.can_grab[1] = false;
+    g.hand(Side::Right, at, 0.0);
+    g.go(5);
+    g.hand(Side::Right, at, 1.0);
+    g.go(5);
+    assert!(g.r.engine.held(Side::Right).is_none() && g.r.engine.focus(Side::Right).hover.is_none());
+    // Allowed again, but the grip was already closed: it takes a fresh squeeze.
+    g.r.engine.can_grab[1] = true;
+    g.go(5);
+    assert!(g.r.engine.held(Side::Right).is_none());
+    g.hand(Side::Right, at + vec3(0.0, 0.0, 1.5), 0.0);
+    // A ghost stands between the hand and the thing it points at.
+    let ghost = g.r.engine.physics.add(&Body::fixed(Shape::Sphere(0.3)).sensor(), vec3(0.0, 1.0, 0.8), Quat::IDENTITY, None);
+    let a = g.find("a");
+    g.go(5);
+    assert_eq!(g.r.engine.focus(Side::Right).hover, Some(a));
+    g.hand(Side::Right, at + vec3(0.0, 0.0, 1.5), 1.0);
+    g.go(5);
+    assert_eq!(g.r.engine.held(Side::Right), Some(a));
+    // Forbidding it now doesn't make the hand drop what it has. Gravity comes back as it was, not as the default.
+    g.r.engine.can_grab[1] = false;
+    g.r.engine.body_mut(a).unwrap().gravity = 0.25;
+    g.go(5);
+    assert_eq!(g.r.engine.held(Side::Right), Some(a));
+    g.r.engine.release(Side::Right);
+    let b = g.r.engine.body(a).unwrap();
+    assert!(b.gravity == 0.25 && !b.is_held());
+    assert!(g.r.engine.physics.get(ghost).is_some());
+
+    g.r.frame[MOUSE..MOUSE + 3].copy_from_slice(&[4.0, -2.0, 1.0]);
+    g.r.engine.input.take_mouse = true;
+    g.go(1);
+    assert_eq!((g.r.engine.input.mouse.dx, g.r.engine.input.mouse.dy, g.r.engine.input.mouse.wheel), (4.0, -2.0, 1.0));
+    assert_eq!(g.r.frame[MOUSE + 3], 1.0);
+    g.r.engine.input.take_mouse = false;
+    g.go(1);
+    assert_eq!(g.r.frame[MOUSE + 3], 0.0);
+}
+
+/// Looks and body change size together.
+#[test]
+fn resizing_an_entity() {
+    let mut g = Play::new(SCENE);
+    g.go(90);
+    let a = g.find("a");
+    let mass = g.body("a").mass();
+    g.r.engine.resize(a, Vec3::splat(2.0));
+    g.go(90);
+    let (b, t) = (g.r.engine.body(a).unwrap(), *g.r.engine.world.get::<Transform>(a).unwrap());
+    println!("resting {:.3} m up at scale {:?}", b.pos.y, t.scale);
+    assert!((b.pos.y - 1.05).abs() < 0.005 && t.scale == Vec3::splat(0.2) && b.mass() == mass);
+    g.r.engine.teleport(a, vec3(1.0, 3.0, 1.0), Quat::IDENTITY);
+    assert_eq!(g.r.engine.world.get::<Transform>(a).unwrap().pos, vec3(1.0, 3.0, 1.0));
 }
