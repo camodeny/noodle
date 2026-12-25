@@ -7,6 +7,7 @@ pub mod assets;
 pub mod canvas;
 pub mod ecs;
 pub mod glb;
+pub mod heights;
 pub mod host;
 pub mod input;
 pub mod interact;
@@ -16,6 +17,7 @@ pub mod mesh;
 mod paint;
 pub mod particles;
 pub mod physics;
+pub mod player;
 pub mod render;
 pub mod ron;
 pub mod scene;
@@ -33,6 +35,7 @@ pub mod prelude {
     pub use crate::mesh::{Mesh, Vertex, pack_normal, pack_shade};
     pub use crate::particles::*;
     pub use crate::physics::*;
+    pub use crate::player::*;
     pub use crate::render::*;
     pub use crate::scenery::*;
     pub use crate::shape::Shape;
@@ -42,3 +45,5 @@ pub mod prelude {
 
 #[cfg(test)]
 mod torture;
+#[cfg(test)]
+mod torture_changes;

@@ -8,6 +8,7 @@ use crate::interact::*;
 use crate::math::*;
 use crate::particles::Particles;
 use crate::physics::*;
+use crate::player::Player;
 use crate::render::*;
 use crate::{error, info, scene};
 
@@ -70,6 +71,11 @@ pub struct Engine {
     pub dt: f32,
     pub walk_speed: f32,
     pub show_hands: bool,
+    /// Pointing rays, in VR.
+    pub show_lasers: bool,
+    /// May each hand pick things up? For when the grip means something else for a while. A hand keeps what it holds.
+    pub can_grab: [bool; 2],
+    pub player: Player,
     pub(crate) focus: [Focus; 2],
     pub(crate) moving: Moving,
     /// Where the player was last frame.
@@ -95,6 +101,9 @@ impl Engine {
             dt: 1.0 / 72.0,
             walk_speed: 2.5,
             show_hands: true,
+            show_lasers: true,
+            can_grab: [true; 2],
+            player: Player::default(),
             focus: Default::default(),
             moving: Default::default(),
             last_rig: Transform::default(),
@@ -135,6 +144,35 @@ impl Engine {
         let t = self.world.get::<Transform>(e).copied().unwrap_or_default();
         let id = self.physics.add(body, t.pos, t.rot, Some(e));
         self.world.insert(e, Rigid(id));
+    }
+    /// An entity's physics body.
+    pub fn body(&self, e: Entity) -> Option<&BodyState> {
+        self.physics.get(self.world.get::<Rigid>(e)?.0)
+    }
+    /// The same, to change. Wakes it up.
+    pub fn body_mut(&mut self, e: Entity) -> Option<&mut BodyState> {
+        let id = self.world.get::<Rigid>(e)?.0;
+        self.physics.get(id)?;
+        Some(self.physics.body_mut(id))
+    }
+    /// Put an entity somewhere else at once, with its body.
+    pub fn teleport(&mut self, e: Entity, pos: Vec3, rot: Quat) {
+        if let Some(r) = self.world.get::<Rigid>(e).copied() {
+            self.physics.teleport(r.0, pos, rot);
+        }
+        if let Some(t) = self.world.get_mut::<Transform>(e) {
+            (t.pos, t.rot) = (pos, rot);
+        }
+    }
+    /// Make an entity this many times bigger, looks and body alike. Its mass stays the same.
+    pub fn resize(&mut self, e: Entity, by: Vec3) {
+        if let Some(t) = self.world.get_mut::<Transform>(e) {
+            t.scale *= by;
+        }
+        if let Some(r) = self.world.get::<Rigid>(e).copied() {
+            let shape = self.physics.body(r.0).shape.scaled(by);
+            self.physics.set_shape(r.0, shape);
+        }
     }
     /// Spawn something visible and solid in one go.
     pub fn spawn_solid(&mut self, t: Transform, model: Model, body: &Body) -> Entity {
@@ -214,6 +252,7 @@ impl Engine {
         let pose = |i: usize| Transform::new(v(i), Quat { x: f[i + 3], y: f[i + 4], z: f[i + 5], w: f[i + 6] }.normalize());
         self.input.flat = f[1] != 0.0;
         self.input.fly = f[2];
+        self.input.mouse = Mouse { dx: f[MOUSE], dy: f[MOUSE + 1], wheel: f[MOUSE + 2] };
         self.knobs.copy_from_slice(&f[4..8]);
         self.input.head_local = pose(HEAD);
         for (i, h) in self.input.hands.iter_mut().enumerate() {
@@ -245,10 +284,15 @@ impl Engine {
         // Past that point the world runs in slow motion instead of locking up.
         let steps = (self.dt * 60.0 - 0.05).ceil().clamp(1.0, 2.0);
         let h = (self.dt / steps).min(1.0 / 55.0);
+        let footing = self.mark_footing();
+        self.physics.begin_frame();
         for i in 0..steps as u32 {
-            self.drive_held(h * (steps - i as f32));
+            let left = h * (steps - i as f32);
+            self.physics.steer(left);
+            self.drive_held(left);
             self.physics.step(h);
         }
+        self.physics.end_frame();
         for b in &self.physics.bodies {
             if b.asleep || b.kind == BodyKind::Static {
                 continue;
@@ -257,6 +301,7 @@ impl Engine {
                 (t.pos, t.rot) = (b.pos, b.rot);
             }
         }
+        self.stand(footing);
     }
 }
 
@@ -265,11 +310,13 @@ impl Engine {
 /// Layout of the per-frame block `web/anvil.js` fills in:
 /// `[0]` view count, `[1]` 1 on the desktop, `[2]` fly up/down, `[3]` 1 when the target is multiview, `[4..8]` knobs,
 /// `[8..]` two views of 24 (position 3, rotation 4, projection 16), `[56..]` head pose 7,
-/// `[64..]` two hands of 32 (tracked, grip 7, aim 7, trigger, squeeze, stick x/y, stick click, A/X, B/Y, menu).
+/// `[64..]` two hands of 32 (tracked, grip 7, aim 7, trigger, squeeze, stick x/y, stick click, A/X, B/Y, menu),
+/// `[88..91]` mouse movement and wheel on the desktop, and `[91]`, written by the engine: 1 while the game has the mouse.
 pub const FRAME: usize = 128;
 const VIEWS: usize = 8;
 const HEAD: usize = 56;
 const HANDS: usize = 64;
+const MOUSE: usize = 88;
 
 pub struct Runtime {
     pub frame: [f32; FRAME],
@@ -306,6 +353,7 @@ impl Runtime {
         e.render.time = now;
         e.interact();
         self.game.update(e);
+        self.frame[MOUSE + 3] = e.input.take_mouse as u32 as f32;
         let t0 = host::now();
         e.step_physics();
         let t1 = host::now();

@@ -17,7 +17,8 @@ node anvil-billiards.mjs         # thousands of random shots under the momentum 
 1. `web/anvil/anvil.js` writes head, hands and buttons into one block of floats. The desktop simulator fills the same
    block, so the engine has a single input path.
 2. Walking and turning, then grabbing and clicking, then your game's `update`.
-3. Physics takes one step locked to the display rate, so there is no interpolation and no added latency.
+3. Physics takes one step locked to the display rate, so there is no interpolation and no added latency. Then the player
+   stands, falls or rides, on where things now are.
 4. One forward pass draws both eyes with the same draw calls.
 
 ## Why it's quick
@@ -67,7 +68,75 @@ own, which is much faster than a Quest's, so read the GPU rows as shapes, not pr
 
 Physics is the first CPU limit. Sleeping bodies cost almost nothing, so what counts is how many are moving at once.
 
+## Physics
+
+Units are metres, kilograms and seconds. A body is static, kinematic (moves by its velocity, pushes, is never pushed) or
+dynamic. `engine.physics` works on body ids; `engine.body(e)`, `body_mut(e)`, `teleport(e, ..)` and `resize(e, ..)` find the
+body of an entity.
+
+```rust
+// Shapes: Sphere, Capsule, cuboid, cylinder, ellipsoid, and a landscape of heights (static or kinematic only).
+let ground = Shape::heights(samples, 201, 1.0); // 201 to a row, 1 m apart, centred on the body
+engine.attach_body(land, &Body::fixed(ground));
+engine.attach_body(e, &Body::dynamic(Shape::cylinder(0.3, 0.6)).mass(4.0).friction(0.7).bounce(0.15).gravity(0.5).drag(0.1, 0.5));
+engine.attach_body(zone, &Body::kinematic(Shape::Sphere(1.0)).sensor()); // seen by queries, felt by nothing
+
+// Everything can change in play. `body_mut` wakes a body; so do all of these.
+engine.body_mut(e).unwrap().vel = vec3(0.0, 5.0, 0.0);      // also ang, gravity, drag, spin_drag, friction, restitution
+physics.set_mass(id, 12.0);
+physics.set_kind(id, BodyKind::Kinematic);                  // freeze it in place; Dynamic lets go
+physics.set_sensor(id, true);
+engine.resize(e, Vec3::splat(1.4));                         // looks and body; the mass stays
+
+// Take a kinematic body somewhere over the coming frame, carrying what stands on it. It stops when the calls do.
+physics.move_to(platform, pos, rot);
+
+// Welds hold two bodies exactly as they are. They may be cut at any time, and go when either body does.
+let weld = physics.weld(a, b);
+physics.unweld(weld);
+physics.unweld_all(a);
+let welded = physics.joints().iter().any(|j| j.a == a || j.b == a);
+
+// Queries return body, entity, distance, point and normal. They see sensors too, unless `keep` says no.
+let solid = |b: &BodyState| !b.is_sensor() && !b.is_held();
+physics.raycast_where(eye, dir, 70.0, solid);
+physics.sweep(&Shape::Sphere(0.2), from, Quat::IDENTITY, dir, 5.0, solid); // push a shape along
+physics.overlap(&shape, pos, rot, solid);                   // everything in this space
+physics.touching(zone, |b| b.kind == BodyKind::Dynamic);    // what a sensor senses
+physics.near(point, 0.5, solid);                            // nearest first
+```
+
+A landscape's squares are each cut from their +X corner to their +Z corner; draw the mesh the same way and it fits exactly.
+Its size costs nothing: rays and bodies only look at the squares under them.
+
+## The player
+
+The rig, `engine.input.rig`, is the play space; move it to move the player. The engine walks, snap-turns and teleports it, and
+each can be turned off. By default it stays at whatever height it is put. `on_foot` gives the player gravity:
+
+```rust
+engine.player.on_foot = true;            // stand on static and kinematic bodies, fall off them, ride moving ones
+engine.player.leap(2.5);                 // metres up
+engine.player.glide_to(ledge, 0.8);      // fly the feet to a spot in 0.8 s, for ropes and climbing
+engine.player.walk = false;              // also turn, teleport
+engine.player.grounded;                  // also standing_on, rise (speed upwards), velocity, gliding()
+physics.body_mut(id).footing = Footing::Holds; // for a platform that follows the player: hold them up, don't carry them
+```
+
+This runs after physics, so a platform, its rider and what they hold move together. What a hand lets go of keeps the
+player's speed. Turning platforms carry the player round but never turn the view. Walls don't stop the player.
+
+Hands: `engine.can_grab[side as usize] = false` keeps a hand from picking things up while the grip means something else (it
+keeps what it holds), `engine.focus(side)` says what it touches and points at, `engine.show_lasers` hides the pointing rays,
+and `engine.haptic(side, strength, seconds)` buzzes. `hand.velocity` and `hand.angular` are smoothed for throwing.
+
+On the desktop, the mouse looks and is trigger (left) and grip (right), the wheel moves the hand, WASD walks, Space and Ctrl
+float, arrow keys look, E and R (or B) are A and B, F and G are X and Y, Z and X are the left trigger and grip, and Tab is
+menu. Set `engine.input.take_mouse` to steer something else with the mouse: the view and the hand hold still, and
+`engine.input.mouse` has its movement and wheel.
+
 ## Not here yet
 
-Textures, glTF models, see-through materials (particles only), text, skinned animation, triangle-mesh colliders, joints, a native
-Quest build, and anything that has only been seen on a real headset. Rune Rings still needs the Bevy engine.
+Textures, glTF models, see-through materials (particles only), text, skinned animation, triangle-mesh colliders (only grids of
+heights), hinges and other joints that move (only welds), walls that stop the player, a native Quest build, and anything that
+has only been seen on a real headset.
