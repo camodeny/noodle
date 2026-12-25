@@ -1,0 +1,12 @@
+# How games are built for the browser. Passed to cargo with --config, so it holds for games in any repo.
+[target.wasm32-unknown-unknown]
+rustflags = ["-Ctarget-feature=+simd128,+bulk-memory"]
+
+# Tuned for frame time, not download size. Function names stay, so profiles are readable.
+[profile.web]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

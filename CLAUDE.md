@@ -4,10 +4,14 @@ A from-scratch VR engine for the Quest browser. Keep it dependency-free. Read `c
 It was called Anvil until 2026-12-25, and the engine before it was Forge: older commits and branches use those names.
 Rust lives in `~/.cargo/bin` (not on PATH by default): `export PATH=$HOME/.cargo/bin:$PATH`.
 
+## What belongs here
+The engine, and small demos and tests of it. Real games live in their own repos and depend on `crates/noodle` by path. If a
+game needs something from the engine, add it here as a feature any game could use, with nothing about that game in it.
+
 ## How it fits together
 - Wasm imports are in `host.rs` and implemented by `createHost` in `web/noodle/noodle.js`: change both together. Same for the
   per-frame float block (`FRAME` in `app.rs`).
-- `tools/devserver.mjs` (started by `./noodle web <game>`) serves `dist/<game>` and pushes changes over SSE at
+- `tools/devserver.mjs` (started by `./noodle web <game>`) serves the built page and pushes changes over SSE at
   `/__noodle/events` (`asset`, `code`, `building`, `build-error`, `page`). Code rebuilds go to `game.v<N>.wasm`; `swapCode()`
   in `noodle.js` carries the player and named bodies over between two frames.
 
@@ -22,4 +26,4 @@ Rust lives in `~/.cargo/bin` (not on PATH by default): `export PATH=$HOME/.cargo
 
 ## Gotchas
 - GPU timer queries are illegal while a multiview framebuffer is bound: draws get dropped silently.
-- Wasm must be built with the flags in `./noodle` (SIMD); without them physics falls back to slow plain arrays.
+- Wasm must be built with `tools/wasm.toml` (SIMD); without them physics falls back to slow plain arrays.

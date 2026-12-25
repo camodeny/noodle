@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Web dev server: serves dist/<game>, watches sources, and pushes live updates
+// Web dev server: serves a built game, watches sources, and pushes live updates
 // to the page over Server-Sent Events so you never have to leave VR.
 //
-//   node tools/devserver.mjs <game> [--port 8080] [--https] [--host IP]
+// Started by `./noodle web <game>`, which builds the page first:
+//   node tools/devserver.mjs <game folder> <built page> <cargo target folder> [--port 8080] [--https] [--host IP]
 //
-// - games/<game>/assets/**   -> copied to dist, page re-fetches just that asset (`asset` event)
-// - crates/**, games/<game>/src/**, Cargo files -> wasm rebuilt into game.v<N>.wasm, page hot-swaps it (`code`)
+// - <game>/assets/**   -> copied to the built page, page re-fetches just that asset (`asset` event)
+// - crates/**, <game>/src/**, Cargo files -> wasm rebuilt into game.v<N>.wasm, page hot-swaps it (`code`)
 // - web/noodle/**                   -> engine runtime changed, page must reload (`page`)
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -19,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
-const game = args[0];
+const [GAME, DIST, TARGET] = args.slice(0, 3).map((p) => path.resolve(p));
 const opt = (name, dflt) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : dflt;
@@ -28,12 +29,12 @@ const port = Number(opt('--port', 8080));
 const tls = args.includes('--https');
 const live = !args.includes('--release');
 const host = opt('--host') ?? (tls ? lanAddress() : '127.0.0.1');
-if (!game || !fs.existsSync(path.join(ROOT, 'games', game))) {
-  console.error('usage: node tools/devserver.mjs <game> [--port N] [--https] [--host IP]');
+if (!TARGET || !fs.existsSync(path.join(GAME, 'Cargo.toml')) || !fs.existsSync(DIST)) {
+  console.error('run this through ./noodle web <game>');
   process.exit(1);
 }
-const DIST = path.join(ROOT, 'dist', game);
-const ASSETS = path.join(ROOT, 'games', game, 'assets');
+const game = fs.readFileSync(path.join(GAME, 'Cargo.toml'), 'utf8').match(/^name\s*=\s*"(.*)"/m)[1];
+const ASSETS = path.join(GAME, 'assets');
 const env = { ...process.env, PATH: `${process.env.HOME}/.cargo/bin:${process.env.PATH}` };
 
 const WEB = path.join(ROOT, 'web', 'noodle');
@@ -112,10 +113,10 @@ setInterval(() => { for (const res of clients) res.write(': ping\n\n'); }, 15000
 
 // ---- rebuilds -------------------------------------------------------------------
 const build = () => run('cargo', ['build', '-p', game, '--lib', '--target', 'wasm32-unknown-unknown', '--profile', 'web',
-  '--target-dir', 'target/noodle', '--message-format=short'], { RUSTFLAGS: '-Ctarget-feature=+simd128,+bulk-memory' });
-const run = (cmd, argv, extra = {}) =>
+  '--config', path.join(ROOT, 'tools/wasm.toml'), '--target-dir', TARGET, '--message-format=short']);
+const run = (cmd, argv) =>
   new Promise((resolve) => {
-    const p = spawn(cmd, argv, { cwd: ROOT, env: { ...env, ...extra } });
+    const p = spawn(cmd, argv, { cwd: GAME, env });
     let out = '';
     p.stdout.on('data', (d) => (out += d));
     p.stderr.on('data', (d) => { out += d; process.stderr.write(d); });
@@ -137,7 +138,7 @@ async function rebuild() {
     send('build-error', { message: errors || cargo.out.slice(-2000) });
   } else {
     const version = current.version + 1;
-    fs.copyFileSync(path.join(ROOT, 'target/noodle/wasm32-unknown-unknown/web', `${game}.wasm`), path.join(DIST, `game.v${version}.wasm`));
+    fs.copyFileSync(path.join(TARGET, 'wasm32-unknown-unknown/web', `${game.replaceAll('-', '_')}.wasm`), path.join(DIST, `game.v${version}.wasm`));
     fs.rmSync(path.join(DIST, `game.v${version - 2}.wasm`), { force: true });
     current = { url: `./game.v${version}.wasm`, version };
     log(`built v${version} in ${((Date.now() - t0) / 1000).toFixed(1)}s -> hot-swapping ${clients.size} page(s)`);
@@ -178,12 +179,12 @@ if (fs.existsSync(ASSETS)) {
   });
 }
 const codeChanged = debounce(rebuild, 250);
-for (const dir of [path.join(ROOT, 'crates', 'noodle'), path.join(ROOT, 'games', game, 'src')]) {
+for (const dir of [path.join(ROOT, 'crates', 'noodle'), path.join(GAME, 'src')]) {
   fs.watch(dir, { recursive: true }, (_, f) => {
     if (!ignore(f) && /\.(rs|toml|vert|frag|glsl)$/.test(f)) codeChanged();
   });
 }
-fs.watch(path.join(ROOT, 'games', game, 'Cargo.toml'), () => codeChanged());
+fs.watch(path.join(GAME, 'Cargo.toml'), () => codeChanged());
 fs.watch(WEB, (_, f) => {
   if (ignore(f) || !fs.statSync(path.join(WEB, f), { throwIfNoEntry: false })?.isFile()) return;
   fs.copyFileSync(path.join(WEB, f), path.join(DIST, f));

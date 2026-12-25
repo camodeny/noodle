@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 const ROOT = path.resolve(import.meta.dirname, '../..'), PORT = 8796, wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const server = spawn('node', ['tools/devserver.mjs', 'noodle_sandbox', '--port', PORT], { cwd: ROOT, stdio: 'inherit' });
+const server = spawn('node', ['tools/devserver.mjs', 'games/noodle_sandbox', 'dist/noodle_sandbox', 'target/noodle', '--port', PORT], { cwd: ROOT, stdio: 'inherit' });
 const files = { code: 'games/noodle_sandbox/src/lib.rs', shader: 'crates/noodle/src/shaders/sky.frag', scene: 'games/noodle_sandbox/assets/sandbox.scene.ron' };
 const original = Object.fromEntries(Object.entries(files).map(([k, f]) => [k, fs.readFileSync(path.join(ROOT, f), 'utf8')]));
 const edit = (k, a, b) => { if (!original[k].includes(a)) throw new Error('nothing to edit in ' + k); fs.writeFileSync(path.join(ROOT, files[k]), original[k].replace(a, b)); };

@@ -2,16 +2,28 @@
 # The Noodle command line. Usage: ./noodle <command> [game] [flags]
 #
 #   web <game> [--https] [--release] [--port N] [--host IP]   Build and serve with live updates (--release: without)
-#   build-web <game>                                          Build into dist/<game>, a folder any web host can serve
-#   new <name>                                                Start a new game in games/<name>
+#   build-web <game>                                          Build a folder any web host can serve
+#   new <game>                                                Start a new game
 #   check                                                     Type-check everything and run the engine's tests
+#
+# <game> is a name in games/, or the path of a game that lives in its own folder or repo: ./noodle web ../mygame
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$(dirname "$0")" && pwd -P)"
 export PATH="$HOME/.cargo/bin:$PATH"
 cmd="${1:-help}"; shift || true
 
 die() { echo "noodle: $*" >&2; exit 1; }
-need_game() { [[ -n "${1:-}" && -d "$ROOT/games/$1" ]] || die "unknown game '${1:-}'. Games: $(ls "$ROOT/games" | tr '\n' ' ')"; }
+
+# Sets game (its name), dir (its folder) and out (where the built page goes).
+need_game() {
+  [[ -n "${1:-}" ]] || die "which game? One of: $(ls "$ROOT/games" | tr '\n' ' ')or the path of a game's folder"
+  if [[ "$1" != */* && -d "$ROOT/games/$1" ]]; then dir="$ROOT/games/$1"
+  elif [[ -f "$1/Cargo.toml" ]]; then dir="$(cd "$1" && pwd -P)"
+  else die "no game '$1'. Give one of: $(ls "$ROOT/games" | tr '\n' ' ')or the path of a game's folder"; fi
+  game="$(sed -n 's/^name *= *"\(.*\)".*/\1/p' "$dir/Cargo.toml" | head -1)"
+  [[ -n "$game" ]] || die "$dir/Cargo.toml has no package name"
+  if [[ "$dir" == "$ROOT/games/"* ]]; then home="$ROOT"; out="$ROOT/dist/$game"; else home="$dir"; out="$dir/dist"; fi
+}
 
 # About 3% faster. -g keeps function names for the profiler. Install with `brew install binaryen`.
 optimize_wasm() {
@@ -26,37 +38,48 @@ optimize_wasm() {
 
 # Games compile straight to one .wasm file: no bindgen step.
 build_web() {
-  local game="$1" out="$ROOT/dist/$1"
   if command -v rustup >/dev/null; then
     rustup target list --installed | grep -q wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
   fi
-  (cd "$ROOT" && RUSTFLAGS="-Ctarget-feature=+simd128,+bulk-memory" cargo build -p "$game" --lib \
-    --target wasm32-unknown-unknown --profile web --target-dir target/noodle)
+  # The page's script and the engine inside the game talk to each other, so both must come from this copy.
+  (cd "$dir" && cargo metadata --format-version 1) | grep -qF "$ROOT/crates/noodle/Cargo.toml" ||
+    die "$game uses another copy of Noodle. Run that copy's ./noodle, or point the game's Cargo.toml at $ROOT/crates/noodle"
+  (cd "$dir" && cargo build -p "$game" --lib --target wasm32-unknown-unknown --profile web \
+    --config "$ROOT/tools/wasm.toml" --target-dir "$home/target/noodle")
   rm -rf "$out"; mkdir -p "$out"
-  cp "$ROOT/target/noodle/wasm32-unknown-unknown/web/$game.wasm" "$out/game.wasm"
+  cp "$home/target/noodle/wasm32-unknown-unknown/web/${game//-/_}.wasm" "$out/game.wasm"
   optimize_wasm "$out/game.wasm"
   cp "$ROOT/web/noodle/"* "$out/"
-  [[ -d "$ROOT/games/$game/assets" ]] && cp -R "$ROOT/games/$game/assets" "$out/assets"
+  if [[ -d "$dir/assets" ]]; then cp -R "$dir/assets" "$out/assets"; fi
   sed -i.bak "s#<title>Noodle</title>#<title>$game · Noodle</title>#" "$out/index.html" && rm "$out/index.html.bak"
   echo "==> built $out ($(($(wc -c < "$out/game.wasm") / 1024)) KB wasm, $(($(gzip -c "$out/game.wasm" | wc -c) / 1024)) KB gzipped)"
 }
 
 case "$cmd" in
   web)
-    need_game "${1:-}"; game="$1"; shift
+    need_game "${1:-}"; shift
     command -v node >/dev/null || die "the dev server needs Node.js"
     [[ " $* " != *" --https "* ]] || command -v openssl >/dev/null || die "--https requires OpenSSL"
-    build_web "$game"
-    exec node "$ROOT/tools/devserver.mjs" "$game" "$@"
+    build_web
+    exec node "$ROOT/tools/devserver.mjs" "$dir" "$out" "$home/target/noodle" "$@"
     ;;
   build-web)
-    need_game "${1:-}"; build_web "$1" ;;
+    need_game "${1:-}"; build_web ;;
   new)
-    name="${1:-}"; [[ "$name" =~ ^[a-z][a-z0-9_]*$ ]] || die "game name must be snake_case"
-    [[ -e "$ROOT/games/$name" ]] && die "games/$name exists"
-    mkdir -p "$ROOT/games/$name/src" "$ROOT/games/$name/assets"
-    sed "s/^name = .*/name = \"$name\"/" "$ROOT/games/noodle_sandbox/Cargo.toml" > "$ROOT/games/$name/Cargo.toml"
-    cat > "$ROOT/games/$name/src/lib.rs" <<RS
+    # A bare name goes in games/. A path makes a game that stands on its own, ready to be its own repo.
+    [[ -n "${1:-}" ]] || die "what should it be called?"
+    name="$(basename "$1")"; [[ "$name" =~ ^[a-z][a-z0-9_-]*$ ]] || die "a game's name is lower case letters, digits, _ and -"
+    if [[ "$1" == */* ]]; then dir="$1"; else dir="$ROOT/games/$1"; fi
+    [[ -e "$dir" ]] && die "$dir exists"
+    mkdir -p "$dir/src" "$dir/assets"; dir="$(cd "$dir" && pwd -P)"
+    if [[ "$1" == */* ]]; then
+      engine="$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$ROOT/crates/noodle" "$dir" 2>/dev/null || echo "$ROOT/crates/noodle")"
+      printf '[package]\nname = "%s"\nedition = "2024"\nversion = "0.1.0"\n\n[lib]\ncrate-type = ["cdylib", "rlib"]\n\n[dependencies]\nnoodle = { path = "%s" }\n\n# Its own workspace, whatever folder it is in.\n[workspace]\n' "$name" "$engine" > "$dir/Cargo.toml"
+      printf 'target/\ndist/\n.DS_Store\n' > "$dir/.gitignore"
+    else
+      sed "s/^name = .*/name = \"$name\"/" "$ROOT/games/noodle_sandbox/Cargo.toml" > "$dir/Cargo.toml"
+    fi
+    cat > "$dir/src/lib.rs" <<RS
 use noodle::prelude::*;
 
 noodle::game!(MyGame);
@@ -79,7 +102,7 @@ impl Game for MyGame {
     }
 }
 RS
-    cat > "$ROOT/games/$name/assets/main.scene.ron" <<RON
+    cat > "$dir/assets/main.scene.ron" <<RON
 (
   clear_color: (0.5, 0.7, 0.9),
   spawn: (0, 0, 1),
@@ -90,10 +113,10 @@ RS
   ],
 )
 RON
-    echo "==> created games/$name. Try: ./noodle web $name"
+    echo "==> created $dir. Try: ./noodle web $1"
     ;;
   check)
-    cd "$ROOT" && RUSTFLAGS="-Ctarget-feature=+simd128,+bulk-memory" cargo check --workspace --target wasm32-unknown-unknown --target-dir target/noodle && cargo test -p noodle ;;
+    cd "$ROOT" && cargo check --workspace --config tools/wasm.toml --target wasm32-unknown-unknown --target-dir target/noodle && cargo test -p noodle ;;
   *)
-    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' ;;
+    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

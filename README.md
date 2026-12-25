@@ -41,9 +41,12 @@ an address and `--port` to change the port.
 ## Make a game
 
 ```sh
-./noodle new mygame
-./noodle web mygame
+./noodle new ../mygame
+./noodle web ../mygame
 ```
+
+That makes a folder of its own next to the engine, ready to be its own repo. Its `Cargo.toml` points at this copy of
+Noodle. Only small demos and tests belong in this repo's `games/`; those go by name, as in `./noodle web noodle_sandbox`.
 
 ```rust
 use noodle::prelude::*;
@@ -72,7 +75,7 @@ impl Game for MyGame {
 Leave `./noodle web` running while you work. Saving Rust, a shader or a level changes the running game, even inside VR:
 you stay where you are and things keep moving. If a build fails or the game crashes, VR stays open until you save a fix.
 
-`./noodle build-web mygame` makes `dist/mygame`, a folder any web host can serve.
+`./noodle build-web ../mygame` makes `../mygame/dist`, a folder any web host can serve.
 
 ## What it can't do yet
 

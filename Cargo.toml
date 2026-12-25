@@ -18,11 +18,6 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# What the browser gets: tuned for frame time, not download size. Function names stay, so profiles are readable.
-[profile.web]
-inherits = "release"
-strip = "debuginfo"
-
 # Optimised but quick to build, for timing things natively.
 [profile.web-fast]
 inherits = "release"
