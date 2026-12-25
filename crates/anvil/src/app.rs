@@ -227,6 +227,9 @@ impl Engine {
 
     fn step_physics(&mut self) {
         self.physics.impacts.clear();
+        if self.physics.track_outside {
+            self.physics.bodies.iter_mut().for_each(|b| b.outside = Vec3::ZERO);
+        }
         // Normally one step per displayed frame; more only if frames are long.
         // Never more than two: if physics is what made the frame long, extra steps would only make the next one longer.
         // Past that point the world runs in slow motion instead of locking up.

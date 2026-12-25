@@ -88,6 +88,13 @@ impl Shape {
     pub fn cylinder(radius: f32, height: f32) -> Shape {
         Shape::Hull(Rc::new(Hull::cylinder(radius, height, 12)))
     }
+    /// How thick the skin around the ball's centre or the capsule's line is; nothing for things with corners.
+    pub fn roundness(&self) -> f32 {
+        match self {
+            Shape::Sphere(r) | Shape::Capsule { radius: r, .. } => *r,
+            Shape::Hull(_) => 0.0,
+        }
+    }
     pub fn volume(&self) -> f32 {
         let pi = std::f32::consts::PI;
         match self {
@@ -259,7 +266,7 @@ impl Manifold {
     pub fn gap(&self) -> f32 {
         self.points[..self.count].iter().fold(f32::MAX, |m, p| m.min(p.sep))
     }
-    fn flipped(mut self) -> Manifold {
+    pub fn flipped(mut self) -> Manifold {
         self.normal = -self.normal;
         self
     }
@@ -489,6 +496,59 @@ fn hull_hull(a: &Hull, pa: &Pose, b: &Hull, pb: &Pose, margin: f32) -> Option<Ma
     }
 }
 
+/// `x` is running into this hull along `normal`; is it really sliding along the top of another of its faces? Resting things
+/// sit a hair deep, so on a tiled floor the next tile's side looks like a tiny kerb. Returns contact with that face
+/// instead, its normal pointing at `x`. `vel` is how `x` moves past the hull, and `tol` how deep still counts.
+pub fn riding(hull: &Shape, ph: &Pose, x: &Shape, px: &Pose, normal: Vec3, vel: Vec3, tol: f32) -> Option<Manifold> {
+    let Shape::Hull(h) = hull else { return None };
+    let mut best: Option<(f32, Vec3, f32)> = None;
+    // The face it heads into least, if that is a good deal less than it heads along `normal`, or nearly the same way.
+    let toward = vel.dot(normal).abs();
+    let mut least = f32::MAX;
+    for f in &h.faces {
+        let n = ph.r * f.n;
+        let (into, alike) = (-vel.dot(n), n.dot(normal).abs());
+        if alike > 0.9999 || into >= least || into > toward * if alike > 0.95 { 1.1 } else { 0.5 } {
+            continue;
+        }
+        let l = px.r.tmul(n);
+        let lowest = match x {
+            Shape::Sphere(r) => -r,
+            Shape::Capsule { half, radius } => -l.y.abs() * half - radius,
+            Shape::Hull(x) => x.verts.iter().fold(f32::MAX, |m, v| m.min(v.dot(l))),
+        };
+        // The plane, as seen from the middle of `x`.
+        let plane = f.d - (px.p - ph.p).dot(n);
+        if lowest - plane > -tol {
+            least = into;
+            best = Some((lowest - plane, n, plane));
+        }
+    }
+    let (deepest, n, plane) = best?;
+    let mut pts = [Contact::default(); MOST_POINTS];
+    let mut count = 0;
+    let mut add = |arm: Vec3| {
+        let sep = arm.dot(n) - plane;
+        if sep < deepest + 0.005 && count < MOST_POINTS {
+            // Not pushed out, just carried: the tile it is on already sees to the rest.
+            let sep = sep.max(0.0);
+            pts[count] = Contact { pos: px.p + arm - n * (sep * 0.5), sep };
+            count += 1;
+        }
+    };
+    match x {
+        Shape::Hull(x) => x.verts.iter().for_each(|v| add(px.r * *v)),
+        _ => {
+            let ((p, q), r) = segment(x, px);
+            add(p - px.p - n * r);
+            if p != q {
+                add(q - px.p - n * r);
+            }
+        }
+    }
+    reduce(n, &pts[..count])
+}
+
 /// Clip the facing polygon of `inc` against the sides of a reference face.
 fn clip_faces(refh: &Hull, pr: &Pose, face: usize, inc: &Hull, pi: &Pose, margin: f32) -> Option<Manifold> {
     let f = &refh.faces[face];
@@ -496,7 +556,7 @@ fn clip_faces(refh: &Hull, pr: &Pose, face: usize, inc: &Hull, pi: &Pose, margin
     let nl = pi.r.tmul(n);
     let fi = inc.faces.iter().min_by(|x, y| x.n.dot(nl).total_cmp(&y.n.dot(nl)))?;
 
-    const MAX: usize = 40;
+    const MAX: usize = MOST_POINTS;
     let mut poly = [Vec3::ZERO; MAX];
     let mut next = [Vec3::ZERO; MAX];
     let mut len = fi.loop_.len();
@@ -540,7 +600,15 @@ fn clip_faces(refh: &Hull, pr: &Pose, face: usize, inc: &Hull, pi: &Pose, margin
             count += 1;
         }
     }
-    let pts = &pts[..count];
+    reduce(n, &pts[..count])
+}
+
+/// At most this many corners in one contact patch, before thinning out.
+const MOST_POINTS: usize = 40;
+
+/// Thin a contact patch out to four corners.
+fn reduce(n: Vec3, pts: &[Contact]) -> Option<Manifold> {
+    let count = pts.len();
     let mut m = Manifold { normal: n, ..Default::default() };
     if count <= 4 {
         m.points[..count].copy_from_slice(pts);

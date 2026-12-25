@@ -445,3 +445,106 @@ fn planks_meet_in_mid_air() {
     // Contact is worked out once a step, and in that step these can turn by a third of a radian: brief overlap is the price.
     assert!(deepest[100] < 20.0);
 }
+/// A break shot at a rack that has gone to sleep. No ball may act as a wall for even one step.
+#[test]
+fn breaking_a_sleeping_rack_keeps_momentum() {
+    let mut worst = 0.0f32;
+    for i in 0..40 {
+        let mut p = space();
+        let r = 0.0286;
+        let ball = Body::dynamic(Shape::Sphere(r)).mass(0.17).bounce(0.93);
+        for row in 0..5 {
+            for k in 0..=row {
+                p.add(&ball, vec3((k as f32 - row as f32 * 0.5) * (2.0 * r + 0.0002), 0.0, -(row as f32) * (r * 1.7322 + 0.0002)), Quat::IDENTITY, None);
+            }
+        }
+        run(&mut p, 1.0);
+        assert!(p.bodies.iter().all(|b| b.asleep));
+        // Half the time, some have stopped but not yet dozed off.
+        p.bodies.iter_mut().enumerate().filter(|(k, _)| i % 2 == 1 && (k * 7 + i) % 3 == 0).for_each(|(_, b)| b.asleep = false);
+        let v = vec3(0.0, 0.0, -2.0 - i as f32 * 0.15);
+        p.add(&ball.clone().velocity(v), vec3(i as f32 * 0.0005, 0.0, 0.5 + i as f32 * 0.003), Quat::IDENTITY, None);
+        run(&mut p, 0.5);
+        let now = p.bodies.iter().fold(Vec3::ZERO, |t, b| t + b.vel);
+        worst = worst.max(now.distance(v) / v.len());
+    }
+    println!("up to {:.2}% of the break's momentum went missing", worst * 100.0);
+    assert!(worst < 0.001);
+}
+
+/// Ice hockey: a puck must slide equally far whichever way it is hit, and exactly as far as friction says.
+#[test]
+fn friction_is_the_same_all_round() {
+    let mut worst = 0.0f32;
+    for i in 0..24 {
+        let mut p = floor();
+        let a = i as f32 / 24.0 * std::f32::consts::TAU;
+        let mut puck = Body::dynamic(Shape::cylinder(0.1, 0.04)).velocity(vec3(a.cos(), 0.0, a.sin()) * 3.0);
+        puck.friction = 0.15;
+        p.bodies[0].friction = 0.15;
+        let id = p.add(&puck, vec3(0.0, 0.02, 0.0), Quat::IDENTITY, None);
+        run(&mut p, 4.0);
+        let went = p.body(id).pos.flat().len();
+        // v squared over twice the friction times gravity.
+        let want = 9.0 / (2.0 * 0.15 * 9.81);
+        worst = worst.max((went / want - 1.0).abs());
+    }
+    println!("sliding distance off by up to {:.1}%", worst * 100.0);
+    assert!(worst < 0.03);
+}
+/// Slide things over a floor laid in tiles. The joins are perfectly flat, so nothing may trip on them.
+#[test]
+fn tiled_floors_are_smooth() {
+    let mut worst = 0.0f32;
+    for (name, shape, up) in [
+        ("box", Shape::cuboid(Vec3::splat(0.2)), 0.1),
+        ("ball", Shape::Sphere(0.03), 0.03),
+        ("puck", Shape::cylinder(0.1, 0.05), 0.025),
+        ("lying capsule", Shape::Capsule { half: 0.15, radius: 0.05 }, 0.05),
+    ] {
+        let (mut lost, mut hop) = (0.0f32, 0.0f32);
+        for i in 0..24 {
+            let mut p = Physics::default();
+            for x in -8..8 {
+                for z in -8..8 {
+                    let mut tile = Body::fixed(Shape::cuboid(vec3(0.5, 0.2, 0.5)));
+                    tile.friction = 0.0;
+                    p.add(&tile, vec3(x as f32 * 0.5 + 0.25, -0.1, z as f32 * 0.5 + 0.25), Quat::IDENTITY, None);
+                }
+            }
+            let a = i as f32 / 24.0 * std::f32::consts::TAU;
+            let speed = [0.5, 2.0, 6.0][i % 3];
+            let v = vec3(a.cos(), 0.0, a.sin()) * speed;
+            let lying = if name == "lying capsule" { Quat::rot_x(std::f32::consts::FRAC_PI_2) } else { Quat::rot_y(i as f32) };
+            let id = p.add(&Body::dynamic(shape.clone()), vec3(0.1, up, 0.13), lying, None);
+            run(&mut p, 0.3);
+            p.body_mut(id).vel = v;
+            for _ in 0..(3.0 / speed / DT) as usize {
+                p.step(DT);
+                hop = hop.max(p.body(id).pos.y - up);
+            }
+            lost = lost.max(p.body(id).vel.distance(v) / speed);
+        }
+        println!("{name}: speed changed by up to {:.1}%, hopped {:.1} mm", lost * 100.0, hop * 1000.0);
+        worst = worst.max(lost).max(hop * 10.0);
+    }
+    assert!(worst < 0.02);
+}
+
+/// A ball spinning hard as it lands goes the way friction sends it, and never bounces off its own spin.
+#[test]
+fn spin_only_matters_through_friction() {
+    let mut worst = 0.0f32;
+    for i in 0..60 {
+        let f = i as f32;
+        let mut p = floor();
+        p.bodies[0].friction = 0.0;
+        let mut ball = Body::dynamic(Shape::Sphere(0.03)).velocity(vec3(2.0, -4.0, 0.0));
+        ball.angular = vec3((f * 1.3).sin(), (f * 2.1).sin(), (f * 0.7).cos()) * 150.0;
+        let id = p.add(&ball, vec3(0.0, 0.5 + f * 0.003, 0.0), Quat::IDENTITY, None);
+        run(&mut p, 1.0);
+        worst = worst.max(p.body(id).vel.distance(vec3(2.0, 0.0, 0.0)));
+    }
+    println!("frictionless landing changed the ball's course by up to {worst:.4} m/s");
+    assert!(worst < 0.01);
+}

@@ -5,9 +5,11 @@ math, entities, physics, rendering, scenes, input and interactions are all in th
 
 ```sh
 ./forge web anvil_sandbox        # play it, with live updates (add ?emulate to the URL for a pretend Quest 3)
+./forge web anvil_billiards      # a pool table whose scoreboard goes red if the physics makes or loses momentum
 cargo test -p anvil              # engine logic, a scripted grab and throw, and odd experiments (`torture*.rs`)
 cd tools/webtest && npm i && node anvil-live.mjs   # edits code, a shader and a level during a VR session
 node anvil-chaos.mjs             # late updates, broken levels, crashes, flailing hands (after ./forge build-web anvil_sandbox)
+node anvil-billiards.mjs         # thousands of random shots under the momentum meter (after ./forge build-web anvil_billiards)
 ```
 
 ## How a frame works

@@ -37,6 +37,10 @@ mod imp {
         pub fn max(self, o: F4) -> F4 {
             F4(f32x4_pmax(self.0, o.0))
         }
+        #[inline(always)]
+        pub fn sqrt(self) -> F4 {
+            F4(f32x4_sqrt(self.0))
+        }
         /// Per lane: `yes` where `self > 0`, else `no`.
         #[inline(always)]
         pub fn positive(self, yes: F4, no: F4) -> F4 {
@@ -111,6 +115,10 @@ mod imp {
         pub fn max(self, o: F4) -> F4 {
             unsafe { F4(vmaxq_f32(self.0, o.0)) }
         }
+        #[inline(always)]
+        pub fn sqrt(self) -> F4 {
+            unsafe { F4(vsqrtq_f32(self.0)) }
+        }
         /// Per lane: `yes` where `self > 0`, else `no`.
         #[inline(always)]
         pub fn positive(self, yes: F4, no: F4) -> F4 {
@@ -178,6 +186,10 @@ mod imp {
         #[inline(always)]
         pub fn max(self, o: F4) -> F4 {
             self.zip(o, |a, b| if a < b { b } else { a })
+        }
+        #[inline(always)]
+        pub fn sqrt(self) -> F4 {
+            F4(self.0.map(f32::sqrt))
         }
         /// Per lane: `yes` where `self > 0`, else `no`.
         #[inline(always)]

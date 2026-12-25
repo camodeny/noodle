@@ -67,6 +67,9 @@ pub struct BodyState {
     pub restitution: f32,
     pub gravity: f32,
     pub inv_mass: f32,
+    /// Everything that can't be pushed (floors, walls, kinematic things) gave it this much momentum this frame, when
+    /// `Physics::track_outside` is on.
+    pub outside: Vec3,
     inv_inertia_local: Vec3,
     pub asleep: bool,
     /// Never sleeps while set (held objects).
@@ -179,6 +182,8 @@ pub struct Physics {
     /// Solver steps per second. Higher is stiffer and costs more; the default holds tall stacks.
     pub substep_rate: f32,
     pub impacts: Vec<Impact>,
+    /// Keep `BodyState::outside` up to date. Costs a little, so it is off unless asked for.
+    pub track_outside: bool,
     order: Vec<BodyId>,
     cache: Vec<Cached>,
     cache_old: Vec<Cached>,
@@ -191,6 +196,7 @@ pub struct Physics {
     sides: Vec<[F4; 4]>,
     islands: Vec<u32>,
     woken: Vec<BodyId>,
+    seen: Vec<bool>,
     stamp: u32,
     /// Something is under a much heavier thing, which takes finer steps to hold up.
     strained: bool,
@@ -212,6 +218,8 @@ struct Bounds {
 const OPEN: usize = 12;
 const SLEEP_AFTER: f32 = 0.5;
 const SLOP: f32 = 0.001;
+/// Slower than this, in m/s, counts as lying still: it may fall asleep, and wakes nobody.
+pub const RESTING: f32 = 0.06;
 /// Speed limits, in m/s and rad/s. Past these a number is a mistake, and one mistake would spread to everything it touches.
 const FASTEST: f32 = 1000.0;
 const FASTEST_SPIN: f32 = 250.0;
@@ -225,6 +233,7 @@ impl Default for Physics {
             gravity: vec3(0.0, -9.81, 0.0),
             substep_rate: 240.0,
             impacts: Vec::new(),
+            track_outside: false,
             order: Vec::new(),
             cache: Vec::new(),
             cache_old: Vec::new(),
@@ -236,6 +245,7 @@ impl Default for Physics {
             sides: Vec::new(),
             islands: Vec::new(),
             woken: Vec::new(),
+            seen: Vec::new(),
             stamp: 0,
             strained: false,
         }
@@ -267,6 +277,7 @@ impl Physics {
             gravity: 1.0,
             inv_mass: if dynamic { 1.0 / mass } else { 0.0 },
             inv_inertia_local: if dynamic { vec3(1.0 / i.x, 1.0 / i.y, 1.0 / i.z) } else { Vec3::ZERO },
+            outside: Vec3::ZERO,
             asleep: false,
             keep_awake: false,
             still: 0.0,
@@ -390,6 +401,9 @@ impl Physics {
             b.refresh(dt);
         }
         self.broadphase();
+        if self.rouse() {
+            self.broadphase();
+        }
         self.collide(dt);
         self.solve(dt);
         self.sleep(dt);
@@ -453,6 +467,57 @@ impl Physics {
         self.pairs.sort_unstable();
     }
 
+    /// Wake what is about to be hit, and what that leans on, before anything is solved: whatever still slept would be a
+    /// wall for this step and swallow the blow. Stops after a few dozen, so a tap doesn't wake a whole mountain.
+    fn rouse(&mut self) -> bool {
+        const MOST: usize = 64;
+        if !self.bodies.iter().any(|b| b.used && b.asleep) {
+            return false;
+        }
+        let moves = |b: &BodyState| b.fresh || b.drives() || b.inv_mass > 0.0 && !b.asleep && (b.vel.len2() > RESTING * RESTING || b.keep_awake);
+        // Things at rest pass a blow on whether or not they have dozed off yet.
+        let rests = |b: &BodyState| b.inv_mass > 0.0 && !moves(b);
+        let bodies = &self.bodies;
+        let mut seen = std::mem::take(&mut self.seen);
+        seen.clear();
+        seen.resize(bodies.len(), false);
+        let mut hit = std::mem::take(&mut self.woken);
+        for key in &self.pairs {
+            let (a, b) = ((key >> 32) as u32, *key as u32);
+            for (x, y) in [(a, b), (b, a)] {
+                if !seen[x as usize] && hit.len() < MOST && moves(&bodies[y as usize]) && rests(&bodies[x as usize]) {
+                    seen[x as usize] = true;
+                    hit.push(x);
+                }
+            }
+        }
+        // Outwards one neighbour at a time, through last step's contacts.
+        let mut from = 0;
+        while from < hit.len() && hit.len() < MOST {
+            let edge = hit.len();
+            for c in self.cache.iter().filter(|c| c.count > 0) {
+                let (a, b) = ((c.key >> 32) as u32, c.key as u32);
+                for (x, y) in [(a, b), (b, a)] {
+                    if seen[y as usize] && !seen[x as usize] && hit.len() < MOST && rests(&bodies[x as usize]) {
+                        seen[x as usize] = true;
+                        hit.push(x);
+                    }
+                }
+            }
+            from = edge;
+        }
+        let mut any = false;
+        for id in hit.drain(..) {
+            let b = &mut self.bodies[id as usize];
+            if b.asleep {
+                b.wake();
+                any = true;
+            }
+        }
+        (self.woken, self.seen) = (hit, seen);
+        any
+    }
+
     fn collide(&mut self, dt: f32) {
         self.motion.clear();
         self.inertia.clear();
@@ -497,6 +562,8 @@ impl Physics {
             let rel = Transform { pos: a.r.tmul(b.pos - a.pos), rot: a.rot.conj() * b.rot, scale: Vec3::ONE };
             let turn = rel.rot.x * old.rel.rot.x + rel.rot.y * old.rel.rot.y + rel.rot.z * old.rel.rot.z + rel.rot.w * old.rel.rot.w;
             let same = old.known && (rel.pos - old.rel.pos).len2() < 0.001 * 0.001 && turn.abs() > 0.999_99;
+            // What was worked out at rest says little about something that has just been set moving.
+            let same = same && reach < 0.01 && (a.vel - b.vel).dot(a.r * old.normal) < 0.1;
             // Still apart, and no closer than before.
             if same && old.count == 0 && reach < 0.005 {
                 self.cache.push(Cached { stamp: self.stamp, ..old });
@@ -516,16 +583,33 @@ impl Physics {
                         m
                     });
                 }
+                // Running into the side of something it is already on top of isn't running into it.
+                hit = hit.map(|m| {
+                    if (a.vel - b.vel).dot(m.normal) < 0.002 {
+                        return m;
+                    }
+                    let over = |ground: &BodyState, pg: &Pose, x: &BodyState, px: &Pose| {
+                        let fixed = ground.inv_mass == 0.0;
+                        fixed.then(|| riding(&ground.shape, pg, &x.shape, px, m.normal, x.vel - ground.vel, (x.size * 0.1).min(0.003))).flatten()
+                    };
+                    over(a, &at.0, b, &at.1).or_else(|| over(b, &at.1, a, &at.0).map(Manifold::flipped)).unwrap_or(m)
+                });
                 if let Some(m) = hit {
                     let (pa, pb) = at;
                     new.count = m.count;
                     new.normal = a.r.tmul(m.normal);
                     for (p, out) in m.points[..m.count].iter().zip(&mut new.points) {
                         let half = m.normal * (p.sep * 0.5);
-                        let la = pa.r.tmul(p.pos - half - pa.p);
+                        // Corners turn with the body. The round part of a ball doesn't: whatever its spin, it touches
+                        // straight along the push.
+                        let own = |x: &BodyState, at: &Pose, spot: Vec3, out: Vec3| {
+                            let round = out * x.shape.roundness();
+                            at.r.tmul(spot - round - at.p) + x.r.tmul(round)
+                        };
+                        let la = own(a, &pa, p.pos - half, m.normal);
                         // Start from last step's answer for the same point.
                         let push = old.points[..old.count].iter().find(|o| (o.0 - la).len2() < 0.0004).map_or(0.0, |o| o.2);
-                        *out = (la, pb.r.tmul(p.pos + half - pb.p), push);
+                        *out = (la, own(b, &pb, p.pos + half, -m.normal), push);
                     }
                 }
                 new
@@ -543,7 +627,7 @@ impl Physics {
                 continue;
             }
             for (id, x, other) in [(ia, a, b), (ib, b, a)] {
-                if x.asleep && (other.vel.len2() > 0.01 || other.keep_awake || other.fresh || other.drives()) && !self.woken.contains(&id) {
+                if x.asleep && (other.vel.len2() > RESTING * RESTING || other.keep_awake || other.fresh || other.drives()) && !self.woken.contains(&id) {
                     self.motion[id as usize].0[0] = lane(x.vel, x.inv_mass);
                     self.inertia[id as usize] = inertia(x);
                     self.woken.push(id);
@@ -706,20 +790,33 @@ impl Physics {
             }
             // Second pass without the push-out spring, so it never adds energy.
             iterate::<false>(&mut self.blocks, &mut self.motion, soft, inv_h);
+            if self.track_outside {
+                // Each part of a step starts by giving last time's pushes again, so what stands now is what was given.
+                for k in &self.blocks {
+                    let push = k.points[..k.count].iter().fold(F4::default(), |t, p| t + p.row.impulse);
+                    let all = V4::default().add_scaled(k.n, push).add_scaled(k.t[0], k.tangent[0].impulse).add_scaled(k.t[1], k.tangent[1].impulse);
+                    note_outside(&mut self.bodies, k, all);
+                }
+            }
         }
 
         let zero = F4::default();
         for k in self.blocks.iter_mut().filter(|k| k.bouncy) {
             let mut m = Pair::load(&self.motion, k);
+            let mut bounced = zero;
             for p in &mut k.points[..k.count] {
                 let vn = m.speed(k.n, &p.row);
                 let add = (zero - p.row.mass * (vn + k.restitution * p.approach)).max(zero - p.row.impulse);
                 // Only real hits bounce: fast enough, and touching at some point this step.
                 let add = (F4::splat(-0.6) - p.approach).positive(p.peak.positive(k.restitution.positive(add, zero), zero), zero);
                 p.row.impulse = p.row.impulse + add;
+                bounced = bounced + add;
                 m.push(k.n, &p.row, add);
             }
             m.store(&mut self.motion, k);
+            if self.track_outside {
+                note_outside(&mut self.bodies, k, V4::default().add_scaled(k.n, bounced));
+            }
         }
 
         // Remember impulses for the next step, and note hard hits.
@@ -804,7 +901,7 @@ impl Physics {
                 b.ang *= 1.0 / (1.0 + 8.0 * dt);
             }
             // Without gravity, slow isn't the same as resting: leave drifting things alone.
-            let limit = if heavy * b.gravity.abs() > 0.01 { 0.06 } else { 0.001 };
+            let limit = if heavy * b.gravity.abs() > 0.01 { RESTING } else { 0.001 };
             // `fresh` here means riding on something that moves.
             let calm = b.vel.len() + spin < limit && !b.keep_awake && !b.fresh;
             b.still = if calm { b.still + dt } else { 0.0 };
@@ -909,9 +1006,13 @@ fn iterate<const SOFT: bool>(blocks: &mut [Block], motion: &mut [Motion], soft: 
             continue;
         }
         let limit = k.friction * total;
+        // Friction pulls just as hard whichever way things slide, so limit both directions together.
+        let want = [0, 1].map(|i| k.tangent[i].impulse - k.tangent[i].mass * m.speed(k.t[i], &k.tangent[i]));
+        let long = (want[0] * want[0] + want[1] * want[1]).sqrt();
+        let share = (long - limit).positive(limit / long.max(F4::splat(1e-12)), one);
         for i in 0..2 {
             let r = &mut k.tangent[i];
-            let new = (r.impulse - r.mass * m.speed(k.t[i], r)).clamp(limit);
+            let new = want[i] * share;
             let d = new - r.impulse;
             r.impulse = new;
             m.push(k.t[i], r, d);
@@ -921,6 +1022,18 @@ fn iterate<const SOFT: bool>(blocks: &mut [Block], motion: &mut [Motion], soft: 
         k.twist = new;
         m.twist(k, d);
         m.store(motion, k);
+    }
+}
+
+fn note_outside(bodies: &mut [BodyState], k: &Block, push: V4) {
+    let [x, y, z] = [push.x, push.y, push.z].map(F4::array);
+    for l in 0..k.lanes {
+        let (a, b, p) = (k.a[l] as usize, k.b[l] as usize, vec3(x[l], y[l], z[l]));
+        if bodies[a].inv_mass == 0.0 {
+            bodies[b].outside += p;
+        } else if bodies[b].inv_mass == 0.0 {
+            bodies[a].outside -= p;
+        }
     }
 }
 
