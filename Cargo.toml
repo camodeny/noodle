@@ -7,24 +7,10 @@ edition = "2024"
 version = "0.1.0"
 license = "Unlicense"
 
-[workspace.dependencies]
-bevy = { version = "0.19.1", default-features = false }
-bevy_mod_openxr = "0.6.0"
-bevy_mod_xr = "0.6.0"
-avian3d = "0.7.0"
-wasm-bindgen = "0.2"
-js-sys = "0.3"
-web-sys = "0.3"
-serde = { version = "1", features = ["derive"] }
-ron = "0.10"
-
-# Dev: optimize deps so the engine is playable while iterating on game code.
+# Tests run physics for simulated hours: optimise them.
 [profile.dev]
 opt-level = 1
-[profile.dev.package."*"]
-opt-level = 3
 
-# Native ship build: max perf.
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -32,19 +18,9 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Web build: tuned for frame time, not download size. A headset's CPU is the bottleneck, and "s" made the engine
-# about 14% slower per frame (6.8 vs 6.0 ms on an M1 Pro, web-fast builds). Function names are kept so the
-# browser's profiler stays readable.
-[profile.web]
-inherits = "release"
-opt-level = 3
-strip = "debuginfo"
-
-# Quicker optimized web build for profiling and A/B timing: release opt-level without LTO or a single codegen unit,
-# so a rebuild after an engine change takes about a minute instead of the web profile's long fat-LTO link.
+# Optimised but quick to build, for timing things natively.
 [profile.web-fast]
 inherits = "release"
-opt-level = 3
 lto = "off"
 codegen-units = 16
 strip = "debuginfo"

@@ -1,7 +1,7 @@
 {
-  "name": "forge-webtest",
+  "name": "noodle-webtest",
   "private": true,
   "type": "module",
-  "description": "Headless Chrome smoke test for Forge web builds (flat + emulated WebXR).",
+  "description": "Tests for Noodle web builds in headless Chrome, flat and in an emulated headset.",
   "dependencies": { "puppeteer-core": "^24.0.0" }
 }

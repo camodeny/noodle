@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Noodle</title>
+  <link rel="icon" href="data:," />
+  <style>
+    :root { color-scheme: dark; }
+    html, body { margin: 0; height: 100%; background: #0d1016; color: #e8ecf2; font: 14px/1.4 system-ui, sans-serif; overflow: hidden; }
+    canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+    #hint, #status { position: fixed; background: #000a; padding: 8px 14px; border-radius: 8px; z-index: 2; }
+    #hint { left: 50%; top: 16px; transform: translateX(-50%); text-align: center; }
+    #status { left: 16px; bottom: 16px; max-width: min(640px, 60vw); white-space: pre-wrap; }
+    #status:empty { display: none; }
+    #vr { position: fixed; right: 16px; bottom: 16px; z-index: 2; font: inherit; font-weight: 600; min-height: 46px; padding: 10px 22px; border: 0; border-radius: 999px; background: #ff7a3d; color: #1a0f08; cursor: pointer; }
+    #vr:disabled { background: #444a55; color: #aab; cursor: default; }
+    #crosshair { position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: #fffc; z-index: 2; pointer-events: none; }
+    #loading { position: fixed; inset: 0; display: grid; place-items: center; background: #0d1016; z-index: 3; font-size: 18px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <canvas id="noodle-canvas"></canvas>
+  <div id="loading">Loading…</div>
+  <div id="hint">Click to look around · WASD move · left button trigger · right button grab · T teleport · Q/C turn</div>
+  <div id="crosshair" class="hidden"></div>
+  <div id="status"></div>
+  <button id="vr" disabled>Checking VR…</button>
+  <script type="module">
+    import { startNoodle, installEmulator } from './noodle.js';
+    const $ = (id) => document.getElementById(id);
+    const params = new URLSearchParams(location.search);
+    if (params.has('emulate')) await installEmulator();
+    const dev = await fetch('/__noodle/dev.json', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    let mvTest = false;
+    if (params.has('mvtest')) {
+      mvTest = { canvas: document.createElement('canvas') };
+      mvTest.canvas.id = 'mvtest';
+      $('noodle-canvas').after(mvTest.canvas);
+    }
+    const ui = { vrButton: $('vr'), status: $('status'), hint: $('hint'), loading: $('loading'), crosshair: $('crosshair') };
+    try {
+      window.noodle = await startNoodle({
+        canvas: $('noodle-canvas'), ui, dev: !!dev, mvTest,
+        wasmUrl: dev?.url ?? './game.wasm',
+        maxHz: Number(params.get('hz')) || 120,
+        xrScale: Number(params.get('scale')) || 1,
+      });
+      if (params.has('bench')) {
+        // Starts when you enter VR; `?bench=now` starts straight away on the page.
+        const { runBench } = await import('./bench.js');
+        while (params.get('bench') !== 'now' && !window.noodle.state.session) await new Promise((r) => setTimeout(r, 500));
+        await runBench(window.noodle, { limit: 30, show: (m) => { $('status').textContent = m; } });
+      }
+    } catch (e) {
+      console.error(e);
+      $('loading').textContent = String(e.message ?? e);
+    }
+  </script>
+</body>
+</html>
