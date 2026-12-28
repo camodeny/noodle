@@ -49,7 +49,15 @@ try {
   })));
   check('a picture of another size is live', purple > 3000 && before === 0, `${purple} pixels`);
   fs.writeFileSync(asset(files[1]), original[1]); await wait(1000);
-  const triangles = () => page.evaluate(() => window.noodle.game.stats()[2]), all = await triangles();
+  // Once the simpler versions of the meshes are in, the number of triangles holds still.
+  const triangles = async () => {
+    for (let last = -1, same = 0, i = 0; i < 100; i++) {
+      const n = await page.evaluate(() => window.noodle.game.stats()[2]);
+      if (Math.abs(n - last) < 500 && ++same > 7) return n;
+      if (Math.abs(n - last) >= 500) same = 0;
+      last = n; await wait(200);
+    }
+  }, all = await triangles();
   fs.writeFileSync(asset(files[2]), toys.subarray(0, 5000)); await wait(1200);
   check('a model file cut short is refused', logs.some((l) => l.includes('toys.glb')) && Math.abs((await triangles()) - all) < 2000);
   fs.writeFileSync(asset(files[2]), toys); await wait(1200);

@@ -11,7 +11,8 @@
 //! Two kinds of things are drawn: a [`Model`] is lit like the real thing, and a [`Painted`] thing (paint.rs) is
 //! artwork with a look of its own. They share the picture, the depth and the shadows.
 
-use crate::ecs::World;
+use crate::detail::{Detail, WORTH_IT, pack};
+use crate::ecs::{FxMap, World};
 use crate::host;
 use crate::math::*;
 pub use crate::look::*;
@@ -138,6 +139,10 @@ struct Slice {
     first: u32,
     count: u32,
     radius: f32,
+    /// Its simpler versions are this many meshes, from this one on.
+    coarse: (u32, u32),
+    /// How far off this version can look, for one that is itself a simpler version.
+    error: f32,
 }
 impl Slice {
     fn copy_out(&self, data: &Mesh) -> Mesh {
@@ -182,6 +187,8 @@ struct Chunk {
     slice: Slice,
     center: Vec3,
     material: Material,
+    /// The same with its pieces simplified, simpler and simpler.
+    simpler: Vec<Slice>,
 }
 
 #[derive(Clone, Copy)]
@@ -267,7 +274,7 @@ impl Culler {
     }
     /// Could either eye see this sphere?
     #[inline]
-    fn sees(&self, p: Vec3, r: f32) -> bool {
+    pub fn sees(&self, p: Vec3, r: f32) -> bool {
         self.planes[..self.views].iter().any(|v| v.iter().all(|(n, d)| n.dot(p) + d > -r))
     }
     /// Could either eye see this box? `half`: from its centre to three of its faces.
@@ -278,8 +285,31 @@ impl Culler {
 }
 
 
+/// How coarse things may be drawn: how far off a version of a mesh may look, in its own metres, for a copy of some size at
+/// some distance. See `detail.rs`.
+#[derive(Clone, Copy)]
+pub(crate) struct Eyesight {
+    pub focus: Vec3,
+    /// Metres that cover the pixels we may be off by, at a metre away.
+    apart: f32,
+    /// The same in the shadow map, where everything is as far away.
+    shadow: f32,
+}
+impl Eyesight {
+    /// `at` and `radius`: a ball around it. `scale`: how much bigger than its mesh it is.
+    pub fn slack(&self, at: Vec3, radius: f32, scale: f32) -> f32 {
+        (at.distance(self.focus) - radius).max(0.05) * self.apart / scale.max(1e-9)
+    }
+    pub fn shadow_slack(&self, scale: f32) -> f32 {
+        self.shadow / scale.max(1e-9)
+    }
+}
+
 pub struct Renderer {
     pub env: Environment,
+    /// Detailed meshes are drawn with fewer triangles further off, as long as nothing moves by more than this many pixels.
+    /// 0 always draws every triangle.
+    pub detail: f32,
     /// The daylight, fog and wind of painted things.
     pub paint_sky: PaintSky,
     /// A look that paints the sky instead of `env`'s gradient. See [`SkyDome`](crate::scenery::SkyDome).
@@ -321,6 +351,11 @@ pub struct Renderer {
     pub(crate) painter: Painter,
     pub(crate) letters: Option<crate::canvas::Letters>,
     spare_meshes: Vec<MeshId>,
+    /// Meshes sent off to be simplified, and versions of the shared ones that came back: they go in all at once.
+    jobs: FxMap<u32, (MeshId, bool)>,
+    last_job: u32,
+    shared_jobs: u32,
+    arrived: Vec<(MeshId, Detail)>,
     pub(crate) time: f64,
 }
 
@@ -370,6 +405,7 @@ impl Default for Renderer {
         host::bind_vao(0);
         let mut r = Renderer {
             env: Environment::default(),
+            detail: 1.0,
             paint_sky: PaintSky::default(),
             dome: None,
             shadows: Shadows::default(),
@@ -412,6 +448,10 @@ impl Default for Renderer {
             painter: Painter::default(),
             letters: None,
             spare_meshes: Vec::new(),
+            jobs: FxMap::default(),
+            last_job: 0,
+            shared_jobs: 0,
+            arrived: Vec::new(),
             time: 0.0,
         };
         r.cube = r.add_mesh(&Mesh::unit_box());
@@ -430,12 +470,58 @@ impl Renderer {
         let slice = self.append(m);
         self.meshes.push(slice);
         self.dirty = true;
-        MeshId(self.meshes.len() as u32 - 1)
+        let id = MeshId(self.meshes.len() as u32 - 1);
+        self.shared_jobs += self.simplify(id, m, true) as u32;
+        id
+    }
+    /// Have simpler versions made of a mesh, in the background. They are used once they are here.
+    pub(crate) fn simplify(&mut self, id: MeshId, m: &Mesh, shared: bool) -> bool {
+        // `bounds` means that a shader moves it, and nobody here knows where to.
+        if m.indices.len() / 3 < WORTH_IT || m.bounds.is_some() {
+            return false;
+        }
+        self.last_job += 1;
+        self.jobs.insert(self.last_job, (id, shared));
+        let b = pack(m);
+        host::simplify(self.last_job, b.as_ptr(), b.len());
+        true
+    }
+    /// Whatever is being made for this mesh isn't wanted any more.
+    pub(crate) fn forget_jobs(&mut self, id: MeshId) {
+        self.jobs.retain(|_, m| m.0 != id);
+    }
+    pub(crate) fn detail_arrived(&mut self, job: u32, made: Detail) {
+        let Some((id, shared)) = self.jobs.remove(&job) else { return };
+        self.painter.detail_arrived(id, &made);
+        if !shared {
+            return;
+        }
+        self.arrived.push((id, made));
+        self.shared_jobs -= 1;
+        if self.shared_jobs == 0 {
+            self.unbake();
+            for (id, made) in std::mem::take(&mut self.arrived) {
+                let simpler = made.levels.get(1..).unwrap_or(&[]);
+                let whole = self.meshes[id.index()];
+                let base = self.data.indices[whole.first as usize..(whole.first + whole.count) as usize].iter().min().copied().unwrap_or(0);
+                self.meshes[id.index()].coarse = (self.meshes.len() as u32, simpler.len() as u32);
+                for l in simpler {
+                    self.meshes.push(Slice { first: self.data.indices.len() as u32, count: l.count, radius: whole.radius, coarse: (0, 0), error: l.error });
+                    self.data.indices.extend(made.indices[l.first as usize..][..l.count as usize].iter().map(|i| i + base));
+                }
+            }
+            self.dirty = true;
+        }
+    }
+    /// The simplest version of a mesh that is no further off than this.
+    fn coarsest(meshes: &[Slice], mesh: u32, slack: f32) -> u32 {
+        let (first, n) = meshes[mesh as usize].coarse;
+        (first..first + n).take_while(|m| meshes[*m as usize].error <= slack).last().unwrap_or(mesh)
     }
     /// A number for a mesh that isn't in the shared buffers.
     pub(crate) fn reserve_mesh(&mut self) -> MeshId {
         self.spare_meshes.pop().unwrap_or_else(|| {
-            self.meshes.push(Slice { first: 0, count: 0, radius: 0.0 });
+            self.meshes.push(Slice { first: 0, count: 0, radius: 0.0, coarse: (0, 0), error: 0.0 });
             MeshId(self.meshes.len() as u32 - 1)
         })
     }
@@ -451,7 +537,7 @@ impl Renderer {
         let first = self.data.indices.len() as u32;
         self.data.vertices.extend_from_slice(&m.vertices);
         self.data.indices.extend(m.indices.iter().map(|i| i + base));
-        Slice { first, count: m.indices.len() as u32, radius: m.radius() }
+        Slice { first, count: m.indices.len() as u32, radius: m.radius(), coarse: (0, 0), error: 0.0 }
     }
     /// Drop the merged scenery (it sits at the end of the buffers) so it can be rebuilt.
     fn unbake(&mut self) {
@@ -468,7 +554,8 @@ impl Renderer {
         self.dirty = true;
         self.baked_from = (self.data.vertices.len(), self.data.indices.len());
         type Key = ([u32; 5], [i32; 2]);
-        let mut groups: Vec<(Key, Material, Mesh)> = Vec::new();
+        // The last part: the same corners again for each simpler version, and how far off it is.
+        let mut groups: Vec<(Key, Material, Mesh, Vec<(Vec<u32>, f32)>)> = Vec::new();
         for (_, (t, m)) in world.query::<(&Transform, &Model)>() {
             if !m.fixed {
                 continue;
@@ -482,11 +569,11 @@ impl Renderer {
             let g = match groups.iter().position(|g| g.0 == key) {
                 Some(i) => i,
                 None => {
-                    groups.push((key, Material { color: Vec3::ONE, ..mat }, Mesh::default()));
+                    groups.push((key, Material { color: Vec3::ONE, ..mat }, Mesh::default(), Vec::new()));
                     groups.len() - 1
                 }
             };
-            let out = &mut groups[g].2;
+            let (_, _, out, simpler) = &mut groups[g];
             let s = self.meshes[m.mesh.0 as usize];
             let range = s.first as usize..(s.first + s.count) as usize;
             let idx = &self.data.indices[range];
@@ -501,14 +588,33 @@ impl Renderer {
                     color: pack_color(vec3(c(0), c(1), c(2)) * mat.color),
                 });
             }
+            // Pieces with fewer versions than the others join in with their last.
+            let version = |k: u32| if k == 0 || s.coarse.1 == 0 { s } else { self.meshes[(s.coarse.0 + k.min(s.coarse.1) - 1) as usize] };
+            let scale = t.scale.abs().max_element();
+            while simpler.len() < s.coarse.1 as usize {
+                simpler.push(simpler.last().cloned().unwrap_or((out.indices.clone(), 0.0)));
+            }
+            for (k, (indices, error)) in simpler.iter_mut().enumerate() {
+                let v = version(k as u32 + 1);
+                indices.extend(self.data.indices[v.first as usize..(v.first + v.count) as usize].iter().map(|i| i - lo + base));
+                *error = error.max(v.error * scale);
+            }
             out.indices.extend(idx.iter().map(|i| i - lo + base));
         }
-        for (_, material, mesh) in groups {
+        for (_, material, mesh, simpler) in groups {
             let (lo, hi) =
                 mesh.vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), v| (l.min(v.pos), h.max(v.pos)));
             let mut slice = self.append(&mesh);
             slice.radius = (hi - lo).len() * 0.5;
-            self.baked.push(Chunk { slice, center: (lo + hi) * 0.5, material });
+            let base = self.data.vertices.len() as u32 - mesh.vertices.len() as u32;
+            let simpler = (simpler.into_iter())
+                .map(|(indices, error)| {
+                    let first = self.data.indices.len() as u32;
+                    self.data.indices.extend(indices.iter().map(|i| i + base));
+                    Slice { first, count: indices.len() as u32, error, ..slice }
+                })
+                .collect();
+            self.baked.push(Chunk { slice, simpler, center: (lo + hi) * 0.5, material });
         }
     }
 
@@ -628,6 +734,9 @@ impl Renderer {
         self.shadow_batches.clear();
         let area = ShadowArea { center, sun: env.sun_dir, half: sh.half, depth: sh.depth };
         let in_shadow = |p: Vec3, r: f32| area.touches(p, r);
+        // Half the picture is `proj[5]` times its height a metre away. A shadow may be off by half a texel.
+        let apart = views.iter().map(|v| 2.0 / (v.proj.0[5] * host::view_height().max(1.0))).fold(f32::MAX, f32::min);
+        let sight = Eyesight { focus, apart: apart * self.detail, shadow: (sh.half / sh.size as f32).min(sh.nudge * 0.5) * self.detail };
         for (_, (t, m)) in world.query::<(&Transform, &Model)>() {
             if m.fixed {
                 continue;
@@ -641,11 +750,12 @@ impl Renderer {
             if see {
                 // Small spheres far away don't need the detail.
                 let far = m.mesh == self.sphere && (t.pos - focus).len2() > (r * 40.0).powi(2);
-                self.visible.push((if far { self.sphere_lod.0 } else { m.mesh.0 }, inst));
+                let scale = t.scale.abs().max_element();
+                self.visible.push((if far { self.sphere_lod.0 } else { Self::coarsest(&self.meshes, m.mesh.0, sight.slack(t.pos, r, scale)) }, inst));
             }
             if cast {
                 let mesh = if m.mesh == self.sphere { self.sphere_lod } else { m.mesh };
-                self.casters.push((mesh.0, inst));
+                self.casters.push((Self::coarsest(&self.meshes, mesh.0, sight.shadow_slack(t.scale.abs().max_element())), inst));
             }
         }
         for (mesh, inst, p, r) in self.transient.drain(..) {
@@ -654,7 +764,12 @@ impl Renderer {
             }
         }
         for c in &self.baked {
-            let b = Batch { slice: c.slice, first: self.staging.len() as u32, instances: 1 };
+            let version = |slack: f32| Batch {
+                slice: c.simpler.iter().take_while(|s| s.error <= slack).last().copied().unwrap_or(c.slice),
+                first: self.staging.len() as u32,
+                instances: 1,
+            };
+            let (b, in_shade) = (version(sight.slack(c.center, c.slice.radius, 1.0)), version(sight.shadow_slack(1.0)));
             let (see, cast) = (cull.sees(c.center, c.slice.radius), env.shadows && in_shadow(c.center, c.slice.radius));
             if see || cast {
                 self.staging.push(Instance::new(&Transform::default(), &c.material, 0.0));
@@ -663,14 +778,14 @@ impl Renderer {
                 self.batches.push(b);
             }
             if cast {
-                self.shadow_batches.push(b);
+                self.shadow_batches.push(in_shade);
             }
         }
         Self::group(&self.meshes, &self.visible, &mut self.staging, &mut self.batches);
         let (data, slices) = (&self.data, &self.meshes);
         let shared = |id: MeshId| slices[id.index()].copy_out(data);
         let step = (self.time * sh.sway_rate as f64) as u32;
-        let painted = self.painter.gather(world, &shared, &cull, env.shadows.then_some(&area), focus, ps.wind, step);
+        let painted = self.painter.gather(world, &shared, &cull, env.shadows.then_some(&area), sight, ps.wind, step);
         let mut key = hash_bytes(painted ^ 1, host::bytes(&[u.sun_proj]));
         for (m, i) in &self.casters {
             key = hash_bytes(key ^ *m as u64, host::bytes(&i.rows));
@@ -683,7 +798,7 @@ impl Renderer {
         let shadow_dirty = env.shadows && (key != self.shadow_key || self.dirty || resized);
         self.shadow_key = key;
         if shadow_dirty {
-            self.painter.build(true);
+            self.painter.build(true, None, Some(&area), sight);
             Self::group(&self.meshes, &self.casters, &mut self.staging, &mut self.shadow_batches);
         }
 
@@ -800,6 +915,56 @@ impl Renderer {
             stats.draws += 1;
             stats.instances += b.instances;
             stats.triangles += b.slice.count / 3 * b.instances;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Do the worker's job on the spot.
+    pub(crate) fn simplify_now(r: &mut Renderer, meshes: &[(u32, &Mesh)]) {
+        for (job, m) in meshes {
+            let made = crate::detail::read(&crate::detail::work(&pack(m)));
+            r.detail_arrived(*job, made);
+        }
+        // The engine's own.
+        let rest: Vec<u32> = r.jobs.keys().copied().collect();
+        rest.into_iter().for_each(|j| r.detail_arrived(j, Detail::default()));
+    }
+    fn frame(r: &mut Renderer, w: &mut World) -> u32 {
+        let view = View { proj: Mat4::perspective(1.3, 1.6, 0.05, 1000.0), ..Default::default() };
+        r.render(w, &[view], Vec3::ZERO, false, &[]);
+        r.stats.triangles
+    }
+
+    /// Moving things, fixed scenery and painted things all lose the triangles nobody could see, and only those.
+    #[test]
+    fn far_things_take_fewer_triangles() {
+        let ball = Mesh::unit_sphere(71);
+        let whole = ball.indices.len() as u32 / 3;
+        for kind in 0..3 {
+            let (mut r, mut w) = (Renderer::default(), World::default());
+            r.env.shadows = false;
+            let look = r.add_look(Look::unlit());
+            let first = r.last_job + 1;
+            let mesh = if kind == 2 { r.add_painted(&ball) } else { r.add_mesh(&ball) };
+            let place = Transform::at(vec3(0.0, 0.0, -20.0)).scaled(Vec3::splat(0.3));
+            let e = match kind {
+                2 => w.spawn((place, Painted::new(mesh, look))),
+                _ => w.spawn((place, Model { fixed: kind == 1, ..Model::new(mesh, Material::rgb(1.0, 0.5, 0.2)) })),
+            };
+            assert!(frame(&mut r, &mut w) >= whole, "drawn whole until the simpler ones are there");
+            simplify_now(&mut r, &[(first, &ball)]);
+            let far = frame(&mut r, &mut w);
+            w.get_mut::<Transform>(e).unwrap().pos.z = -0.6;
+            r.rebake = true;
+            let near = frame(&mut r, &mut w);
+            r.detail = 0.0;
+            let all = frame(&mut r, &mut w);
+            println!("kind {kind}: {far} triangles far off, {near} up close, {all} with detail off");
+            assert!(far < 900 && far > 20 && near > whole / 6 && all >= whole);
         }
     }
 }

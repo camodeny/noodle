@@ -5,6 +5,7 @@
 pub mod app;
 pub mod assets;
 pub mod canvas;
+pub mod detail;
 pub mod ecs;
 pub mod glb;
 pub mod heights;

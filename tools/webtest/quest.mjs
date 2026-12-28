@@ -73,13 +73,21 @@ function serve(folder) {
 /// Opens a built page on the headset. `eval` runs in it, `log` is what it said, `close` puts the headset back as it was.
 export async function openOnQuest(folder, { query = '', show = () => {} } = {}) {
   const server = await serve(path.resolve(folder));
-  adb('shell', 'input', 'keyevent', 'KEYCODE_WAKEUP');
+  if (!adb('shell', 'dumpsys', 'power').includes('mWakefulness=Awake')) {
+    // It only notices being put on, so take it off first.
+    adb('shell', 'am', 'broadcast', '-a', 'com.oculus.vrpowermanager.automation_disable');
+    await wait(1500);
+  }
   adb('shell', 'am', 'broadcast', '-a', 'com.oculus.vrpowermanager.prox_close'); // as if it were being worn
+  await wait(500);
+  adb('shell', 'input', 'keyevent', 'KEYCODE_WAKEUP');
   adb('reverse', `tcp:${PORT}`, `tcp:${PORT}`);
   adb('forward', `tcp:${TOOLS}`, 'localabstract:chrome_devtools_remote');
   const restore = () => {
     server.close(); server.closeAllConnections();
-    for (const undo of [['shell', 'am', 'broadcast', '-a', 'com.oculus.vrpowermanager.automation_disable'], ['reverse', '--remove', `tcp:${PORT}`], ['forward', '--remove', `tcp:${TOOLS}`]]) {
+    // Asleep it loses its bearings, and VR won't start again until somebody moves it. QUEST_AWAKE=1 is for several runs in a row.
+    const sleep = process.env.QUEST_AWAKE ? [] : [['shell', 'am', 'broadcast', '-a', 'com.oculus.vrpowermanager.automation_disable']];
+    for (const undo of [...sleep, ['reverse', '--remove', `tcp:${PORT}`], ['forward', '--remove', `tcp:${TOOLS}`]]) {
       try { adb(...undo); } catch { /* unplugged, or already gone */ }
     }
   };
@@ -127,6 +135,9 @@ export async function openOnQuest(folder, { query = '', show = () => {} } = {}) 
     return {
       eval: evaluate, log, send,
       async enterVR() {
+        // A headset that was asleep takes a while to show the page, and VR can't start before that.
+        for (let i = 0; i < 40 && !(await evaluate("document.visibilityState === 'visible'")); i++) await wait(500);
+        await wait(500);
         await evaluate('void noodle.enterVR()');
         for (let i = 0; i < 40; i++) { await wait(500); if (await evaluate('!!noodle.state.session && noodle.state.perf.frames > 0')) return; }
         throw new Error('VR never started: ' + log.slice(-4).join('\n'));

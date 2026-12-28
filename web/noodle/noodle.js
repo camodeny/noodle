@@ -36,13 +36,13 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     const host = createHost();
     const res = await fetch(url);
     if (!res.ok) throw new Error(`${url}: ${res.status}`);
-    const { instance } = await WebAssembly.instantiateStreaming(res, { host: host.imports });
-    host.attach(instance.exports);
+    const { instance, module } = await WebAssembly.instantiateStreaming(res, { host: host.imports });
+    host.attach(instance.exports, module);
     return host;
   }
 
   function createHost() {
-    let ex, u8, f32, vao = 0;
+    let ex, module, u8, f32, vao = 0;
     const enabled = []; // per vertex array object, a bit for each attribute switched on
     const objects = [null], owned = new Map(), borrowed = new Map(), spare = [];
     const own = (o, free) => {
@@ -54,11 +54,23 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     const views = () => { if (u8.buffer !== ex.memory.buffer) { u8 = new Uint8Array(ex.memory.buffer); f32 = new Float32Array(ex.memory.buffer); } };
     const mem = () => { views(); return u8; };
     const text = (p, n) => new TextDecoder().decode(mem().subarray(p, p + n));
-    const pending = [];
+    const pending = [], levels = [];
+    // Meshes are simplified by more copies of the game in workers, on cores of their own, so frames keep coming.
+    const helpers = [];
+    let turn = 0, unfinished = 0;
+    const help = () => {
+      const url = URL.createObjectURL(new Blob([`(${simplifier})()`], { type: 'text/javascript' }));
+      const helper = new Worker(url);
+      helpers.push(helper);
+      URL.revokeObjectURL(url);
+      helper.onmessage = (e) => levels.push(e.data);
+      helper.onerror = (e) => console.error('noodle: simplifying meshes failed:', e.message);
+      helper.postMessage(module);
+    };
     const self = {
       framePtr: 0, waiting: 0, compiling: false,
-      attach(exports) {
-        ex = exports;
+      attach(exports, compiled) {
+        ex = exports; module = compiled;
         u8 = new Uint8Array(ex.memory.buffer); f32 = new Float32Array(ex.memory.buffer);
       },
       init(saved) {
@@ -69,6 +81,13 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       frame(now) {
         was.program = null; was.bound.length = 0;
         for (const p of pending.splice(0)) self.asset(p, files.get(p));
+        // One mesh a frame: handing it over takes a moment.
+        if (levels.length) {
+          const { job, out } = levels.shift(), at = ex.noodle_alloc(out.length);
+          mem().set(out, at);
+          ex.noodle_levels(job);
+          if (!--unfinished) lighter();
+        }
         ex.noodle_frame(now);
       },
       stats() { views(); const p = ex.noodle_stats() >> 2; return f32.slice(p, p + 10); },
@@ -80,7 +99,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       },
       save() { const n = ex.noodle_save(); const p = ex.noodle_blob(); return mem().slice(p, p + n); },
       // Pictures stay for the next build, which most likely wants them again.
-      dispose() { owned.forEach((f) => f()); borrowed.forEach((t) => t.users--); },
+      dispose() { owned.forEach((f) => f()); borrowed.forEach((t) => t.users--); helpers.forEach((h) => h.terminate()); },
       picture(t, i) { self.waiting++; return loadPicture(t, i).catch((e) => status(String(e))).finally(() => self.waiting--); },
     };
     self.imports = {
@@ -128,6 +147,12 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         if (divisor) gl.vertexAttribDivisor(loc, divisor);
       },
       draw(count, type, first, instances) { gl.drawElementsInstanced(gl.TRIANGLES, count, type, first, instances); },
+      simplify(job, p, n) {
+        if (helpers.length < 2) help();
+        const mesh = mem().slice(p, p + n);
+        unfinished++;
+        helpers[turn++ % helpers.length].postMessage({ job, mesh }, [mesh.buffer]);
+      },
       delete(id) {
         owned.get(id)?.(); owned.delete(id);
         const t = borrowed.get(id);
@@ -229,6 +254,27 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       },
     };
     return self;
+  }
+
+  /// The worker's whole program.
+  function simplifier() {
+    let ready;
+    onmessage = async ({ data }) => {
+      if (data instanceof WebAssembly.Module) {
+        const host = Object.fromEntries(WebAssembly.Module.imports(data).map((i) => [i.name, () => 0]));
+        ready = WebAssembly.instantiate(data, { host });
+        return;
+      }
+      const { job, mesh } = data, { exports: ex } = await ready;
+      let out = new Uint8Array(0);
+      try {
+        const into = ex.noodle_work(mesh.length);
+        new Uint8Array(ex.memory.buffer).set(mesh, into);
+        const n = ex.noodle_simplify(), at = ex.noodle_work(0);
+        out = new Uint8Array(ex.memory.buffer).slice(at, at + n);
+      } catch (e) { console.error('noodle: a mesh could not be simplified, so it is always drawn whole:', e.message); }
+      postMessage({ job, out }, [out.buffer]);
+    };
   }
 
   // Compiling happens in the background where the browser can; `finish` collects the result.
@@ -510,12 +556,18 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
 
   // Start at the headset's highest refresh rate. If the game can't hold it, a steady lower rate looks far better than
   // a high one with dropped frames, so step down.
-  let rates = [], hz = 0, slow = 0;
+  let rates = [], allRates = [], hz = 0, slow = 0;
   async function nextRate(session) {
     if (!rates.length) return;
     hz = rates.shift(); slow = 0;
     await session.updateTargetFrameRate(hz).catch((e) => report(`${hz} Hz refused: ${e}`));
     report(`asked for ${hz} Hz, running at ${session.frameRate ?? '?'} Hz`);
+  }
+  // The meshes have their simpler versions now, so a rate that was too much while loading may be fine after all.
+  function lighter() {
+    if (!state.session || state.probe || !(hz < allRates[0])) return;
+    rates = [...allRates];
+    nextRate(state.session);
   }
   function holdRate(fps) {
     if (state.probe) return; // a stress test overloads things on purpose
@@ -534,7 +586,8 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       await gl.makeXRCompatible();
       xr = (await multiviewTarget(session)) ?? (await plainTarget(session));
       xr.space = await session.requestReferenceSpace('local-floor');
-      rates = [...(session.supportedFrameRates ?? [])].filter((r) => r >= 72 && r <= maxHz).sort((x, y) => y - x);
+      allRates = [...(session.supportedFrameRates ?? [])].filter((r) => r >= 72 && r <= maxHz).sort((x, y) => y - x);
+      rates = [...allRates];
     } catch (e) {
       console.error('noodle: could not enter VR', e);
       report(`could not enter VR: ${e}`);

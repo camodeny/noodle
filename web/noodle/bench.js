@@ -2,6 +2,7 @@
 // fits, and reports what each amount costs. Works on the desktop, in the emulator and in a headset.
 export const TESTS = [
   { id: 1, name: 'triangles (thousands)', steps: [250, 500, 1000, 2000, 4000, 8000, 16000] },
+  { id: 9, name: 'triangles in the scene (thousands), drawn as seen', steps: [1000, 2000, 5000, 10000, 20000, 40000, 80000], settle: 2500 },
   { id: 2, name: 'moving objects', steps: [500, 1000, 2000, 5000, 10000, 20000, 50000] },
   { id: 3, name: 'different meshes (draw calls)', steps: [100, 250, 500, 1000, 2000, 4000] },
   { id: 4, name: 'fixed scenery pieces', steps: [1000, 5000, 20000, 50000, 100000] },
