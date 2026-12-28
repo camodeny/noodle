@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Packs pictures into one KTX2 file of ASTC blocks, a layer each, with their smaller versions. Needs Arm's `astcenc`
-// (github.com/ARM-software/astc-encoder), in the PATH or as $ASTCENC, and macOS's `sips` or ImageMagick to resize.
+// (github.com/ARM-software/astc-encoder), in the PATH or as $ASTCENC, and macOS's `sips` to resize.
 //
 //   node tools/ktx2.mjs <out.ktx2> <blocks, such as 6x6> [--linear] <picture> [picture ...]
 //
