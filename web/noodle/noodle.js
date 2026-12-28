@@ -44,7 +44,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   function createHost() {
     let ex, u8, f32, vao = 0;
     const enabled = []; // per vertex array object, a bit for each attribute switched on
-    const objects = [null], owned = new Map(), spare = [];
+    const objects = [null], owned = new Map(), borrowed = new Map(), spare = [];
     const own = (o, free) => {
       const id = spare.pop() ?? objects.length;
       objects[id] = o; enabled[id] = 0;
@@ -79,7 +79,8 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         ex.noodle_asset(name.length);
       },
       save() { const n = ex.noodle_save(); const p = ex.noodle_blob(); return mem().slice(p, p + n); },
-      dispose() { owned.forEach((f) => f()); },
+      // Pictures stay for the next build, which most likely wants them again.
+      dispose() { owned.forEach((f) => f()); borrowed.forEach((t) => t.users--); },
       picture(t, i) { self.waiting++; return loadPicture(t, i).catch((e) => status(String(e))).finally(() => self.waiting--); },
     };
     self.imports = {
@@ -127,7 +128,13 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         if (divisor) gl.vertexAttribDivisor(loc, divisor);
       },
       draw(count, type, first, instances) { gl.drawElementsInstanced(gl.TRIANGLES, count, type, first, instances); },
-      delete(id) { owned.get(id)?.(); owned.delete(id); objects[id] = null; spare.push(id); },
+      delete(id) {
+        owned.get(id)?.(); owned.delete(id);
+        const t = borrowed.get(id);
+        if (t && !--t.users) { pictures.delete(t.key); t.gone = true; freeTexture(t); }
+        borrowed.delete(id);
+        objects[id] = null; spare.push(id);
+      },
 
       // Textures. Flags: 1 repeat, 2 sRGB, 4 no mipmaps, 8 blocky.
       create_texture: (flags) => own(newTexture(1, flags), freeTexture),
@@ -136,19 +143,20 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         let t = pictures.get(key);
         if (!t) {
           const paths = names.split('\n');
-          pictures.set(key, (t = { ...newTexture(paths.length, flags), paths, key }));
+          pictures.set(key, (t = { ...newTexture(paths.length, flags), paths, key, users: 0 }));
           paths.forEach((_, i) => self.picture(t, i));
         }
-        objects.push(t);
+        t.users++;
+        objects.push(t); borrowed.set(objects.length - 1, t);
         return objects.length - 1;
       },
       texture_pixels(id, w, h, p) {
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
         fillTexture(objects[id], w, h, mem().slice(p, p + w * h * 4));
       },
       texture_canvas(id, w, h, p, n) {
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
         fillTexture(objects[id], w, h, paintCanvas(w, h, text(p, n)));
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); // array textures refuse it
       },
       measure_text(fp, fn, p, n) { const c = pad(); c.font = text(fp, fn); return c.measureText(text(p, n)).width; },
       bind_texture(unit, id) {
@@ -297,7 +305,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     if (!res.ok) throw new Error(`${path}: ${res.status}`);
     // The colours exactly as painted: no profile conversion, and nothing multiplied by alpha.
     const image = await createImageBitmap(await res.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
-    if (isLatest(`picture ${layer} ${t.key}`, turn)) {
+    if (isLatest(`picture ${layer} ${t.key}`, turn) && !t.gone) {
       if (t.width && t.layers > 1 && (t.width !== image.width || t.height !== image.height)) {
         status(`${path}: every picture in a texture array has to be ${t.width}x${t.height}`);
       } else fillTexture(t, image.width, image.height, image, layer);

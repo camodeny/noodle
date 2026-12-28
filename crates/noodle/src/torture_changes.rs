@@ -601,3 +601,16 @@ fn changes_cost() {
     time("step, the same with 8 welds", 2000, &mut |_| p.step(DT));
     assert!(sum != 0.5);
 }
+
+/// Nothing turns a loose body into ground.
+#[test]
+fn a_loose_body_cannot_become_ground() {
+    let mut p = Physics::default();
+    let id = p.add(&Body::dynamic(Shape::Sphere(0.5)), vec3(0.0, 5.0, 0.0), Quat::IDENTITY, None);
+    let ground = || Shape::heights(vec![0.0; 9], 3, 1.0);
+    p.set_shape(id, ground());
+    assert!(matches!(p.body(id).shape, Shape::Sphere(_)));
+    p.set_kind(id, BodyKind::Static);
+    p.set_shape(id, ground());
+    assert!(matches!(p.body(id).shape, Shape::Heights(_)));
+}

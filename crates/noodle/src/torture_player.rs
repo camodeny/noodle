@@ -503,3 +503,29 @@ fn resizing_an_entity() {
     g.r.engine.teleport(a, vec3(1.0, 3.0, 1.0), Quat::IDENTITY);
     assert_eq!(g.r.engine.world.get::<Transform>(a).unwrap().pos, vec3(1.0, 3.0, 1.0));
 }
+
+/// However fast the player falls, what they let go of falls with them. A teleport still isn't a throw.
+#[test]
+fn letting_go_in_a_long_fall() {
+    for frames in [70, 120, 170, 210] {
+        let mut g = Play::new(SCENE);
+        let at = vec3(0.0, 1.0, -1.0);
+        g.hand(Side::Right, at, 0.0);
+        g.go(5);
+        g.hand(Side::Right, at, 1.0);
+        g.go(5);
+        let a = g.find("a");
+        assert_eq!(g.r.engine.held(Side::Right), Some(a));
+        g.r.engine.player.on_foot = true;
+        g.r.engine.input.rig.pos.y += 400.0;
+        g.go(frames);
+        let falling = g.r.engine.player.velocity.y;
+        g.r.engine.release(Side::Right);
+        let ball = g.r.engine.body(a).unwrap().vel.y;
+        println!("falling at {falling:.1} m/s, let go at {ball:.1}");
+        assert!(falling < -5.0 && (falling - g.r.engine.player.rise).abs() < 0.5 && (ball - falling).abs() < 0.5);
+        g.r.engine.input.rig.pos.x += 5.0;
+        g.go(1);
+        assert_eq!(g.r.engine.player.velocity, Vec3::ZERO);
+    }
+}

@@ -97,6 +97,8 @@ struct Draw {
 struct Program {
     live: u32,
     next: u32,
+    /// The last one didn't compile. Wait for new code before trying again.
+    broken: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,7 +224,8 @@ impl LookSlot {
                 look_program(&self.look, &text, &defines, pass)
             }
         };
-        self.programs[pass as usize].next = program;
+        let p = &mut self.programs[pass as usize];
+        (p.next, p.broken) = (program, false);
     }
     fn compile_all(&mut self, sources: &FxMap<String, Option<String>>) {
         self.variant = variant(&self.look, Pass::OneEye);
@@ -239,14 +242,14 @@ impl LookSlot {
     /// The shader to use now, if there is one yet.
     fn program(&mut self, sources: &FxMap<String, Option<String>>, pass: Pass) -> Option<u32> {
         let p = self.programs[pass as usize];
-        if p.live == 0 && p.next == 0 {
+        if p.live == 0 && p.next == 0 && !p.broken {
             self.compile(sources, pass);
         }
         let p = &mut self.programs[pass as usize];
         if p.next != 0 {
             match host::program_state(p.next, 0) {
-                host::PROGRAM_READY => *p = Program { live: p.next, next: 0 },
-                host::PROGRAM_BROKEN => p.next = 0,
+                host::PROGRAM_READY => *p = Program { live: p.next, ..Default::default() },
+                host::PROGRAM_BROKEN => (p.next, p.broken) = (0, true),
                 _ => {}
             }
         }
@@ -510,7 +513,7 @@ impl Painter {
         true
     }
 
-    /// `see_through`: only those, or only the others. False if some had to wait for their shaders.
+    /// `see_through`: only those, or only the others. False if some shaders are still compiling.
     pub fn draw(&mut self, pass: Pass, see_through: bool, stats: &mut RenderStats) -> bool {
         let draws = std::mem::take(if pass == Pass::Shadow { &mut self.shadow_draws } else { &mut self.draws });
         let split = if pass == Pass::Shadow { draws.len() } else { draws.partition_point(|d| d.phase < 2) };
@@ -518,7 +521,8 @@ impl Painter {
         for d in if see_through { &draws[split..] } else { &draws[..split] } {
             if worn.is_none_or(|(look, _)| look != d.look) {
                 let ready = self.wear(d.look, pass, 0);
-                complete &= ready;
+                // Only a shader on its way is worth another try: a file that arrives asks for one itself.
+                complete &= ready || self.looks[d.look as usize].programs[pass as usize].next == 0;
                 worn = Some((d.look, ready));
             }
             let (Some((_, true)), Some(m)) = (worn, &self.meshes[(d.mesh & 0xff_ffff) as usize]) else { continue };
@@ -738,6 +742,16 @@ mod tests {
         s.world.get_mut::<Transform>(plant).unwrap().pos.x = 200.0;
         s.redraws();
         assert_eq!(s.redraws(), 0);
+    }
+
+    #[test]
+    fn a_shader_file_that_never_comes_costs_nothing() {
+        let mut s = Stage::new();
+        let look = s.render.add_look(Look::custom(&["nowhere.glsl"]));
+        s.put(AHEAD, look, |p| p.casts(Casts::Yes));
+        assert_eq!((s.redraws(), s.redraws()), (1, 0));
+        s.render.painter.source_arrived("nowhere.glsl", b"void main() {}");
+        assert_eq!((s.redraws(), s.redraws()), (1, 0), "here after all");
     }
 
     #[test]

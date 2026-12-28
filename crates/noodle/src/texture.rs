@@ -69,7 +69,7 @@ impl Renderer {
     pub fn set_canvas(&mut self, t: TextureId, c: &Canvas) {
         host::texture_canvas(t.id, c.width, c.height, c.ops.as_ptr(), c.ops.len());
     }
-    /// Free a texture that nothing uses any more.
+    /// Free a texture that nothing uses any more. A picture that was loaded several times goes with the last of them.
     pub fn remove_texture(&mut self, t: TextureId) {
         host::delete(t.id);
     }

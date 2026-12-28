@@ -470,6 +470,9 @@ impl Physics {
         if !(half.is_finite() && half.x.min(half.y).min(half.z) > 0.0) {
             return crate::error!("a body was given an impossible size, so it kept the old one: {shape:?}");
         }
+        if matches!(shape, Shape::Heights(_)) && self.bodies[id as usize].kind == BodyKind::Dynamic {
+            return crate::error!("a landscape can't be pushed around, so a dynamic body kept its old shape");
+        }
         let b = self.disturb(id);
         b.shape = shape;
         b.weigh();

@@ -151,14 +151,16 @@ impl Engine {
         self.input.place();
     }
 
-    /// Work out how fast the player is going, leaving out jumps. Returns whether this was one.
+    /// Work out how fast the player is going, leaving out jumps. Returns whether this was too far in one
+    /// frame to steer held things along: they have to be put there.
     pub(crate) fn note_travel(&mut self, was: &Transform) -> bool {
         let now = self.input.rig;
         let turned = (now.rot * was.rot.conj()).to_rotation_vector().len();
-        let jumped = was.pos.distance(now.pos) >= 0.3 || turned >= 0.1;
         let went = now.pos - was.pos - Vec3::Y * self.player.stepped;
+        // Falling, riding and gliding are travel however fast they are.
+        let jumped = (went - self.player.carried).len() >= 0.3 || turned >= 0.1;
         self.player.velocity = if jumped { Vec3::ZERO } else { went / self.dt };
         self.player.stepped = 0.0;
-        jumped
+        was.pos.distance(now.pos) >= 0.3 || turned >= 0.1
     }
 }

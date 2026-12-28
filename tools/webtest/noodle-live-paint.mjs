@@ -58,6 +58,35 @@ try {
   await page.evaluate(() => window.noodle.swapCode('game.wasm')); await wait(1000);
   const after = await page.evaluate(() => performance.getEntriesByType('resource').filter((r) => r.name.endsWith('.png')).length);
   check('new code keeps the pictures it has', after === loads && Math.abs((await triangles()) - all) < 2000, `${after - loads} downloads`);
+  // Straight from the engine's side of the page: pictures asked for twice, and texture arrays after a canvas was painted.
+  const textures = await page.evaluate(async () => {
+    const game = window.noodle.game, { gl } = window.noodle.state, to = game.imports, freed = [], free = gl.deleteTexture;
+    gl.deleteTexture = (t) => { freed.push(t); free.call(gl, t); };
+    const say = (words, use) => { // borrow the frame block to pass text the way the game does
+      const at = new Uint8Array(game.block().buffer, game.framePtr, 512), was = at.slice(), b = new TextEncoder().encode(words);
+      at.set(b); const out = use(game.framePtr, b.length); new Uint8Array(game.block().buffer, game.framePtr, 512).set(was); return out;
+    };
+    while (gl.getError());
+    const sheet = to.create_texture(0); say("fillStyle=\t'#fff\nfillRect\t0\t0\t4\t4\n", (p, n) => to.texture_canvas(sheet, 4, 4, p, n));
+    const array = say('textures/daisy.png\ntextures/daisy.png', (p, n) => to.load_texture(p, n, 0)), error = gl.getError();
+    const [a, b] = [0, 1].map(() => say('textures/reeds.png', (p, n) => to.load_texture(p, n, 5)));
+    await new Promise((r) => setTimeout(r, 500));
+    to.delete(a); const early = freed.length; to.delete(b); to.delete(array); to.delete(sheet);
+    const late = say('textures/reeds.png', (p, n) => to.load_texture(p, n, 5)); to.delete(late); // gone before it arrives
+    await new Promise((r) => setTimeout(r, 500));
+    delete gl.deleteTexture;
+    return { error, early, freed: freed.length, after: gl.getError() };
+  });
+  check('a texture array after a canvas', textures.error === 0);
+  check('a picture goes with its last user', textures.early === 0 && textures.freed === 4 && textures.after === 0, JSON.stringify(textures));
+  // A shader that never worked is tried once, not every frame.
+  const second = await browser.newPage(); await second.setRequestInterception(true);
+  second.on('request', (q) => (q.url().endsWith('flowers.glsl') ? q.respond({ status: 200, body: 'oops' }) : q.continue()));
+  await second.evaluateOnNewDocument(() => { window.shaders = 0; const d = TextDecoder.prototype.decode; TextDecoder.prototype.decode = function (x) { const t = d.call(this, x); window.shaders += t.startsWith('#version'); return t; }; });
+  await second.goto(`http://localhost:${PORT}/`); await wait(2500);
+  const seen = () => second.evaluate(() => [window.shaders, window.noodle.state.perf.frames]), [s0, f0] = await seen(); await wait(1000); const [s1, f1] = await seen();
+  check('a shader broken from the start is tried once', s1 === s0 && f1 > f0 + 10, `${s1 - s0} more in ${f1 - f0} frames`);
+  await second.close();
   const bad = logs.filter((l) => /pageerror|panick|INVALID/i.test(l));
   check('no runtime errors', bad.length === 0, bad.slice(0, 3).join('\n'));
 } finally {
