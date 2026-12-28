@@ -3,6 +3,7 @@
 //! Each mesh has its own buffers. Each pair of mesh and look has a list of where its copies are, sent only when it
 //! changes, so scenery that stands still costs two calls: "this mesh" and "draw".
 
+use crate::detail::{Detail, Part, Patch};
 use crate::ecs::{FxMap, World};
 use crate::host;
 use crate::look::*;
@@ -60,6 +61,9 @@ struct PaintMesh {
     copies: Option<(u32, u32)>,
     center: Vec3,
     half: Vec3,
+    /// Once they are made: its versions as a whole, the first being all of it, and its patches.
+    levels: Vec<Part>,
+    patches: Vec<Patch>,
 }
 
 /// Where the copies of one mesh with one look are, for one pass.
@@ -76,6 +80,8 @@ struct Key {
     order: i16,
     look: u32,
     mesh: u32,
+    /// Which of the mesh's versions: 0 is all of it.
+    level: u8,
     /// Millimetres from the player, or the reverse for see-through things.
     distance: u32,
     item: u32,
@@ -87,9 +93,12 @@ struct Draw {
     order: i16,
     look: u32,
     mesh: u32,
+    level: u8,
     distance: u32,
     copies: u32,
     vao: u32,
+    /// Which of `Painter::parts` to draw.
+    parts: (u32, u32),
 }
 
 /// A shader in use, and the one that will replace it once it has compiled.
@@ -140,7 +149,7 @@ pub(crate) struct Painter {
     looks: Vec<LookSlot>,
     meshes: Vec<Option<PaintMesh>>,
     groups: Vec<(Group, bool)>,
-    slots: FxMap<(u32, u32, bool), Slot>,
+    slots: FxMap<(u32, u32, u8, bool), Slot>,
     transient: Vec<(Painted, Transform)>,
     /// Shader files games' looks are made of.
     sources: FxMap<String, Option<String>>,
@@ -149,6 +158,8 @@ pub(crate) struct Painter {
     shadow_keys: Vec<Key>,
     draws: Vec<Draw>,
     shadow_draws: Vec<Draw>,
+    /// Stretches of indices, (first, count), for the picture and for the shadows.
+    parts: [Vec<(u32, u32)>; 2],
     /// Goes up when a mesh or a look changes, which can change shadows too.
     version: u32,
     /// Looks handed out for changing since the last frame.
@@ -334,6 +345,8 @@ impl PaintMesh {
             copies,
             center: (lo + hi) * 0.5,
             half: (hi - lo) * 0.5,
+            levels: vec![Part { first: 0, count: m.indices.len() as u32, error: 0.0 }],
+            patches: Vec::new(),
         }
     }
     fn stride(streams: &[bool; 4]) -> usize {
@@ -341,6 +354,10 @@ impl PaintMesh {
     }
     fn free(self) {
         [Some(self.vertices), Some(self.indices), self.copies.map(|c| c.0)].into_iter().flatten().for_each(|b| host::delete(b));
+    }
+    /// The simplest version that is no further off than this.
+    fn coarsest(&self, slack: f32) -> u8 {
+        self.levels[1..].iter().take_while(|l| l.error <= slack).count() as u8
     }
     /// Tell GL how to read this mesh, once. Attribute numbers are those in `look.glsl`.
     fn slot(&self) -> Slot {
@@ -376,7 +393,8 @@ impl PaintMesh {
 impl Painter {
     /// Find what each pass has to draw. Returns a number that changes when the shadows would.
     #[allow(clippy::too_many_arguments)]
-    pub fn gather(&mut self, world: &mut World, shared: &dyn Fn(MeshId) -> Mesh, cull: &Culler, shadow: Option<&ShadowArea>, focus: Vec3, wind: f32, step: u32) -> u64 {
+    pub fn gather(&mut self, world: &mut World, shared: &dyn Fn(MeshId) -> Mesh, cull: &Culler, shadow: Option<&ShadowArea>, sight: Eyesight, wind: f32, step: u32) -> u64 {
+        let focus = sight.focus;
         for i in std::mem::take(&mut self.touched) {
             let l = &mut self.looks[i as usize];
             let new = l.look.code.is_none() && l.variant != variant(&l.look, Pass::OneEye);
@@ -414,7 +432,8 @@ impl Painter {
                 Casts::Yes | Casts::Only => true,
                 Casts::No => false,
             };
-            let casts = casts && shadow.is_some_and(|s| s.touches(center, (half[0].abs() + half[1].abs() + half[2].abs()).len()));
+            let radius = (half[0].abs() + half[1].abs() + half[2].abs()).len();
+            let casts = casts && shadow.is_some_and(|s| s.touches(center, radius));
             if !see && !casts {
                 continue;
             }
@@ -425,7 +444,11 @@ impl Painter {
             };
             let mm = ((center - focus).len() * 1000.0).min(4e9) as u32;
             let distance = if phase == 2 { !mm } else { mm };
-            let key = Key { phase, order: p.order, look: p.look.0, mesh: p.mesh.index() as u32, distance, item: self.items.len() as u32 };
+            let scale = t.scale.abs().max_element();
+            // A long wall is as near as its nearest part.
+            let away = nearest(focus - center, &half);
+            let level = m.coarsest(sight.slack(focus + Vec3::X * away, 0.0, scale));
+            let key = Key { phase, order: p.order, look: p.look.0, mesh: p.mesh.index() as u32, level, distance, item: self.items.len() as u32 };
             let [x, y, z] = axes;
             self.items.push(Placed {
                 rows: [[x.x, y.x, z.x, t.pos.x], [x.y, y.y, z.y, t.pos.y], [x.z, y.z, z.z, t.pos.z]],
@@ -438,7 +461,7 @@ impl Painter {
             }
             if casts {
                 // The order here is up to the entities, not to where the player stands.
-                self.shadow_keys.push(Key { distance: 0, ..key });
+                self.shadow_keys.push(Key { distance: 0, level: m.coarsest(sight.shadow_slack(scale)), ..key });
                 hash = hash_bytes(hash ^ (key.look as u64) << 32 ^ key.mesh as u64, host::bytes(&self.items[key.item as usize..=key.item as usize]));
                 if look.moves || look.sway.is_some() && wind != 0.0 {
                     hash = hash_bytes(hash, &step.to_le_bytes());
@@ -459,7 +482,7 @@ impl Painter {
         }
         self.keys.sort_unstable();
         self.shadow_keys.sort_unstable();
-        self.build(false);
+        self.build(false, Some(cull), None, sight);
         // Far to near, in whole draws.
         let first = self.draws.partition_point(|d| d.phase < 2);
         self.draws[first..].sort_by_key(|d| (d.order, d.distance));
@@ -467,12 +490,14 @@ impl Painter {
     }
 
     /// Runs of the same mesh and look become draws, and any that moved send their places again.
-    pub fn build(&mut self, shadow: bool) {
+    pub fn build(&mut self, shadow: bool, cull: Option<&Culler>, area: Option<&ShadowArea>, sight: Eyesight) {
+        let parts = &mut self.parts[shadow as usize];
+        parts.clear();
         let (keys, draws) = if shadow { (&self.shadow_keys, &mut self.shadow_draws) } else { (&self.keys, &mut self.draws) };
         draws.clear();
         let places = &mut self.scratch;
         places.clear();
-        for run in keys.chunk_by(|a, b| (a.phase, a.order, a.look, a.mesh) == (b.phase, b.order, b.look, b.mesh)) {
+        for run in keys.chunk_by(|a, b| (a.phase, a.order, a.look, a.mesh, a.level) == (b.phase, b.order, b.look, b.mesh, b.level)) {
             let k = run[0];
             let Some(mesh) = &self.meshes[k.mesh as usize] else { continue };
             if mesh.count == 0 {
@@ -482,10 +507,10 @@ impl Painter {
             places.extend(run.iter().map(|k| self.items[k.item as usize]));
             // Same mesh and look, but another `order`: it needs a list of its own. (Rare: UI-like things.)
             let mut turn = (k.order != 0) as u32;
-            while k.order != 0 && draws.iter().any(|d: &Draw| (d.look, d.mesh) == (k.look, k.mesh | turn << 24)) {
+            while k.order != 0 && draws.iter().any(|d: &Draw| (d.look, d.mesh, d.level) == (k.look, k.mesh | turn << 24, k.level)) {
                 turn += 1;
             }
-            let slot = self.slots.entry((k.look, k.mesh | turn << 24, shadow)).or_insert_with(|| mesh.slot());
+            let slot = self.slots.entry((k.look, k.mesh | turn << 24, k.level, shadow)).or_insert_with(|| mesh.slot());
             let list = &places[start..];
             if host::bytes(&slot.sent) != host::bytes(list) {
                 slot.sent = list.to_vec();
@@ -494,7 +519,36 @@ impl Painter {
                 host::buffer_data(host::ARRAY_BUFFER, b.as_ptr(), b.len(), host::DYNAMIC_DRAW);
             }
             let copies = mesh.copies.map_or(run.len() as u32, |c| c.1);
-            draws.push(Draw { phase: k.phase, order: k.order, look: k.look, mesh: k.mesh | turn << 24, distance: k.distance, copies, vao: slot.vao });
+            let from = parts.len();
+            if run.len() == 1 && mesh.patches.len() > 1 {
+                // On its own, each patch gets what it needs, and those out of sight get nothing.
+                let t = &list[0].rows;
+                let (x, y, z) = (vec3(t[0][0], t[1][0], t[2][0]), vec3(t[0][1], t[1][1], t[2][1]), vec3(t[0][2], t[1][2], t[2][2]));
+                let scale = x.len2().max(y.len2()).max(z.len2()).sqrt();
+                for p in &mesh.patches {
+                    let c = vec3(t[0][3], t[1][3], t[2][3]) + x * p.center.x + y * p.center.y + z * p.center.z;
+                    let r = p.radius * scale;
+                    if cull.is_some_and(|k| !k.sees(c, r)) || area.is_some_and(|a| !a.touches(c, r)) {
+                        continue;
+                    }
+                    let slack = if shadow { sight.shadow_slack(scale) } else { sight.slack(c, r, scale) };
+                    let l = p.levels.iter().take_while(|l| l.error <= slack).last().unwrap_or(&p.levels[0]);
+                    match parts[from..].last_mut() {
+                        Some(last) if last.0 + last.1 == l.first => last.1 += l.count,
+                        _ => parts.push((l.first, l.count)),
+                    }
+                }
+                let whole = mesh.levels[k.level as usize];
+                if whole.count < parts[from..].iter().map(|p| p.1).sum() {
+                    parts.truncate(from);
+                    parts.push((whole.first, whole.count));
+                }
+            } else {
+                let l = mesh.levels[k.level as usize];
+                parts.push((l.first, l.count));
+            }
+            let parts = (from as u32, parts.len() as u32);
+            draws.push(Draw { phase: k.phase, order: k.order, look: k.look, mesh: k.mesh | turn << 24, level: k.level, distance: k.distance, copies, vao: slot.vao, parts });
         }
     }
 
@@ -527,10 +581,13 @@ impl Painter {
             }
             let (Some((_, true)), Some(m)) = (worn, &self.meshes[(d.mesh & 0xff_ffff) as usize]) else { continue };
             host::bind_vao(d.vao);
-            host::draw(m.count, m.index_type, 0, d.copies);
-            stats.draws += 1;
+            let size = if m.index_type == host::UNSIGNED_SHORT { 2 } else { 4 };
+            for (first, count) in &self.parts[(pass == Pass::Shadow) as usize][d.parts.0 as usize..d.parts.1 as usize] {
+                host::draw(*count, m.index_type, *first as usize * size, d.copies);
+                stats.draws += 1;
+                stats.triangles += count / 3 * d.copies;
+            }
             stats.instances += d.copies;
-            stats.triangles += m.count / 3 * d.copies;
         }
         *(if pass == Pass::Shadow { &mut self.shadow_draws } else { &mut self.draws }) = draws;
         complete
@@ -567,7 +624,7 @@ impl Painter {
         if let Some(old) = std::mem::replace(&mut self.meshes[i], mesh) {
             old.free();
             // GL remembers which buffers each pair reads, so they start over.
-            self.slots.retain(|(_, m, _), s| {
+            self.slots.retain(|(_, m, _, _), s| {
                 let keep = (m & 0xff_ffff) as usize != i;
                 if !keep {
                     host::delete(s.vao);
@@ -578,6 +635,37 @@ impl Painter {
         }
         self.version += 1;
     }
+    /// Patches and simpler versions of a mesh are ready. Its indices are replaced by those of all of them.
+    pub fn detail_arrived(&mut self, id: MeshId, made: &Detail) {
+        let Some(Some(m)) = self.meshes.get_mut(id.index()) else { return };
+        if made.levels.is_empty() {
+            return;
+        }
+        // Not the vertex array that happens to be bound: those keep the buffer they had, which stays the same one.
+        host::bind_vao(0);
+        host::bind_buffer(host::ELEMENT_ARRAY_BUFFER, m.indices);
+        if m.index_type == host::UNSIGNED_SHORT {
+            let short: Vec<u16> = made.indices.iter().map(|i| *i as u16).collect();
+            let b = host::bytes(&short);
+            host::buffer_data(host::ELEMENT_ARRAY_BUFFER, b.as_ptr(), b.len(), host::STATIC_DRAW);
+        } else {
+            let b = host::bytes(&made.indices);
+            host::buffer_data(host::ELEMENT_ARRAY_BUFFER, b.as_ptr(), b.len(), host::STATIC_DRAW);
+        }
+        (m.levels, m.patches) = (made.levels.clone(), made.patches.clone());
+        self.version += 1;
+    }
+}
+
+/// How far a spot is from a box, given as in `Culler::sees_box`. The spot is measured from the box's middle.
+fn nearest(p: Vec3, half: &[Vec3; 3]) -> f32 {
+    let out = |h: &Vec3| {
+        let l = h.len();
+        if l > 1e-9 { (p.dot(*h).abs() / l - l).max(0.0) } else { 0.0 }
+    };
+    // Flat boxes have no third direction to be out in: the straight way to the middle covers those.
+    let boxed = half.iter().map(|h| out(h) * out(h)).sum::<f32>().sqrt();
+    boxed.max(p.len() - half.iter().map(|h| h.len2()).sum::<f32>().sqrt())
 }
 
 /// Everything painted. See [`crate::look`].
@@ -620,6 +708,7 @@ impl Renderer {
     pub fn add_painted(&mut self, m: &Mesh) -> MeshId {
         let id = self.reserve_mesh();
         self.painter.set_mesh(id, Some(PaintMesh::new(m, None)));
+        self.simplify(id, m, false);
         id
     }
     /// Many copies of a mesh in one draw, moved by the shader of a custom look: fish, moths, petals. Give the mesh
@@ -630,7 +719,9 @@ impl Renderer {
         self.painter.set_mesh(id, Some(PaintMesh::new(if copies.is_empty() { &nothing } else { m }, Some(copies))));
         id
     }
+    /// Fit for doing every frame, so no simpler versions are made of it: it is drawn whole at any distance.
     pub fn replace_painted(&mut self, id: MeshId, m: &Mesh) {
+        self.forget_jobs(id);
         self.painter.set_mesh(id, Some(PaintMesh::new(m, None)));
     }
     pub fn replace_swarm(&mut self, id: MeshId, m: &Mesh, copies: &[SwarmCopy]) {
@@ -639,6 +730,7 @@ impl Renderer {
     }
     /// Free a mesh made with `add_painted` or `add_swarm`. Nothing may use it any more.
     pub fn remove_painted(&mut self, id: MeshId) {
+        self.forget_jobs(id);
         self.painter.set_mesh(id, None);
         self.release_mesh(id);
     }

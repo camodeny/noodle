@@ -412,6 +412,11 @@ impl Runtime {
         let (path, data) = blob.split_at(path_len);
         self.engine.asset(&String::from_utf8_lossy(path), data);
     }
+    /// The blob holds the simpler versions of a mesh that `Renderer` asked for.
+    pub fn levels(&mut self, job: u32) {
+        let blob = std::mem::take(&mut self.blob);
+        self.engine.render.detail_arrived(job, crate::detail::read(&blob));
+    }
     /// Fill the blob with the state to carry over; returns its length.
     pub fn save(&mut self) -> usize {
         self.blob = host::bytes(&self.engine.snapshot()).to_vec();
@@ -459,6 +464,30 @@ macro_rules! game {
             #[unsafe(no_mangle)]
             extern "C" fn noodle_asset(path_len: usize) {
                 rt().asset(path_len)
+            }
+            #[unsafe(no_mangle)]
+            extern "C" fn noodle_levels(job: u32) {
+                rt().levels(job)
+            }
+            // The page runs a second copy of the game in a worker, which never calls anything but these two.
+            static mut WORK: Vec<u8> = Vec::new();
+            #[unsafe(no_mangle)]
+            #[allow(static_mut_refs)]
+            extern "C" fn noodle_work(len: usize) -> *mut u8 {
+                unsafe {
+                    if len > 0 {
+                        WORK = vec![0; len];
+                    }
+                    WORK.as_mut_ptr()
+                }
+            }
+            #[unsafe(no_mangle)]
+            #[allow(static_mut_refs)]
+            extern "C" fn noodle_simplify() -> usize {
+                unsafe {
+                    WORK = $crate::detail::work(&WORK);
+                    WORK.len()
+                }
             }
             #[unsafe(no_mangle)]
             extern "C" fn noodle_save() -> usize {

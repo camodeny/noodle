@@ -70,9 +70,11 @@ impl Bench {
         engine.spawn_solid(Transform::at(vec3(0.0, -0.5, 0.0)).scaled(vec3(80.0, 1.0, 80.0)), floor, &Body::fixed(Shape::cuboid(vec3(80.0, 1.0, 80.0))));
         engine.render.rebake = true;
         let cube = engine.render.cube;
+        engine.render.detail = if test == 1 { 0.0 } else { 1.0 };
         match test {
-            // Triangles: copies of a ball with about 20,000 of them, `n` thousand triangles in all, holding still.
-            1 => {
+            // Triangles: copies of a ball with about 20,000 of them, `n` thousand triangles in all, holding still. Every one
+            // drawn, then only those that show.
+            1 | 9 => {
                 let ball = *self.ball.get_or_insert_with(|| engine.render.add_mesh(&Mesh::unit_sphere(71)));
                 let copies = n / 20;
                 for i in 0..copies {
