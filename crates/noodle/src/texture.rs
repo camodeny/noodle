@@ -38,15 +38,17 @@ impl Sampling {
 }
 
 impl Renderer {
-    /// A PNG or JPG from the game's assets. Usable straight away: it is see-through until it arrives, and the page's
+    /// A PNG or JPG from the game's assets, or a KTX2 file of ASTC blocks (`tools/ktx2.mjs` makes them): those take a
+    /// quarter to a ninth of the memory, but the page can't make smaller versions of them, so the file has to have them. Usable straight away: it is see-through until it arrives, and the page's
     /// loading screen waits for it. Saving the file updates it in place.
     pub fn load_texture(&mut self, path: &str, sampling: impl Into<Sampling>) -> TextureId {
         TextureId { id: host::load_texture(path.as_ptr(), path.len(), sampling.into().flags()), array: false }
     }
-    /// Several pictures of the same size as layers of one texture: `texture(uTex0, vec3(uv, layer))` in a shader.
+    /// Several pictures of the same size, or a single KTX2 file with layers, as layers of one texture: `texture(uTex0, vec3(uv, layer))` in a shader.
     pub fn load_texture_array(&mut self, paths: &[&str], sampling: impl Into<Sampling>) -> TextureId {
         let all = paths.join("\n");
-        TextureId { id: host::load_texture(all.as_ptr(), all.len(), sampling.into().flags()), array: paths.len() > 1 }
+        let packed = all.ends_with(".ktx2");
+        TextureId { id: host::load_texture(all.as_ptr(), all.len(), sampling.into().flags() | (packed as u32) << 4), array: packed || paths.len() > 1 }
     }
     /// From red, green, blue and alpha bytes, top row first.
     pub fn add_texture(&mut self, width: u32, height: u32, rgba: &[u8], sampling: impl Into<Sampling>) -> TextureId {
