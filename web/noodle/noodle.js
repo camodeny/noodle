@@ -41,12 +41,16 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     return host;
   }
 
+  // Work that would hold up a frame waits for the gap after it, one piece at a time.
   const repaint = new Map(); // textures to paint again
   function between() {
     const [next] = repaint;
-    if (!next) return;
-    repaint.delete(next[0]);
-    if (!next[0].gone) paintTexture(next[0], ...next[1]);
+    if (next) {
+      repaint.delete(next[0]);
+      if (!next[0].gone) paintTexture(next[0], ...next[1]);
+    } else if (game.answers && !game.dead) {
+      try { game.takeAnswer(); } catch (e) { crashed(e); }
+    }
   }
 
   function createHost() {
@@ -65,7 +69,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     const pending = [], levels = [];
     // Meshes are simplified by more copies of the game in workers, on cores of their own, so frames keep coming.
     const helpers = [];
-    let turn = 0, unfinished = 0;
+    let turn = 0, unfinished = 0, answer = null;
     const help = () => {
       const url = URL.createObjectURL(new Blob([`(${simplifier})()`], { type: 'text/javascript' }));
       const helper = new Worker(url);
@@ -89,13 +93,6 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       frame(now) {
         was.program = null; was.bound.length = 0;
         for (const p of pending.splice(0)) self.asset(p, files.get(p));
-        // One mesh a frame: handing it over takes a moment.
-        if (levels.length) {
-          const { job, out } = levels.shift(), at = ex.noodle_alloc(out.length);
-          mem().set(out, at);
-          ex.noodle_levels(job);
-          if (!--unfinished) lighter();
-        }
         ex.noodle_frame(now);
       },
       stats() { views(); const p = ex.noodle_stats() >> 2; return f32.slice(p, p + 10); },
@@ -104,6 +101,17 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         const p = ex.noodle_alloc(name.length + data.length);
         mem().set(name, p); u8.set(data, p + name.length);
         ex.noodle_asset(name.length);
+      },
+      get answers() { return levels.length; },
+      get busy() { return unfinished > 0; },
+      /// Take in one simplified mesh. Its indices go straight to the graphics chip.
+      takeAnswer() {
+        const { job, out, rest } = levels.shift(), at = ex.noodle_alloc(out.length);
+        mem().set(out, at);
+        answer = rest;
+        ex.noodle_levels(job);
+        answer = null;
+        if (!--unfinished) lighter();
       },
       save() { const n = ex.noodle_save(); const p = ex.noodle_blob(); return mem().slice(p, p + n); },
       // Pictures stay for the next build, which most likely wants them again.
@@ -155,11 +163,14 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         if (divisor) gl.vertexAttribDivisor(loc, divisor);
       },
       draw(count, type, first, instances) { gl.drawElementsInstanced(gl.TRIANGLES, count, type, first, instances); },
-      simplify(job, p, n) {
+      buffer_answer(t, usage) { gl.bufferData(t, answer, usage); },
+      keep_loading() { self.compiling = true; },
+      /// `all`: the game wants the indices too.
+      simplify(job, all, p, n) {
         if (helpers.length < 2) help();
         const mesh = mem().slice(p, p + n);
         unfinished++;
-        helpers[turn++ % helpers.length].postMessage({ job, mesh }, [mesh.buffer]);
+        helpers[turn++ % helpers.length].postMessage({ job, all, mesh }, [mesh.buffer]);
       },
       delete(id) {
         owned.get(id)?.(); owned.delete(id);
@@ -284,15 +295,21 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         ready = WebAssembly.instantiate(data, { host });
         return;
       }
-      const { job, mesh } = data, { exports: ex } = await ready;
-      let out = new Uint8Array(0);
+      const { job, all, mesh } = data, { exports: ex } = await ready;
+      let out = new Uint8Array(0), rest = out;
       try {
         const into = ex.noodle_work(mesh.length);
         new Uint8Array(ex.memory.buffer).set(mesh, into);
         const n = ex.noodle_simplify(), at = ex.noodle_work(0);
         out = new Uint8Array(ex.memory.buffer).slice(at, at + n);
+        const count = new Uint32Array(out.buffer)[3], points = new Uint32Array(mesh.buffer)[0];
+        if (!all && count) {
+          rest = new Uint32Array(out.buffer, n - count * 4);
+          rest = points > 0xffff ? rest.slice() : new Uint16Array(rest);
+          out = out.slice(0, n - count * 4);
+        }
       } catch (e) { console.error('noodle: a mesh could not be simplified, so it is always drawn whole:', e.message); }
-      postMessage({ job, out }, [out.buffer]);
+      postMessage({ job, out, rest }, out.buffer === rest.buffer ? [out.buffer] : [out.buffer, rest.buffer]);
     };
   }
 
@@ -540,7 +557,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     const ms = performance.now() - t0;
     state.perf.frames++; state.perf.engineMs += ms;
     meter.add(t0, ms); fit.cpu = ms;
-    if (repaint.size) setTimeout(between);
+    if (repaint.size || game.answers) setTimeout(between);
     if (!ready && !game.waiting && !game.compiling) { ready = true; ui.loading?.classList.add('hidden'); }
   }
 
@@ -582,16 +599,17 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
 
   // Start at the headset's highest refresh rate. If the game can't hold it, a steady lower rate looks far better than
   // a high one with dropped frames, so step down.
-  let rates = [], allRates = [], hz = 0, slow = 0;
+  // After a while without trouble, try the next rate up; twice as long after each time that didn't work out.
+  let rates = [], allRates = [], hz = 0, slow = 0, calm = 0, enough = 8;
   async function nextRate(session) {
     if (!rates.length) return;
-    hz = rates.shift(); slow = 0;
+    hz = rates.shift(); slow = calm = 0;
     await session.updateTargetFrameRate(hz).catch((e) => report(`${hz} Hz refused: ${e}`));
     report(`asked for ${hz} Hz, running at ${session.frameRate ?? '?'} Hz`);
   }
   // When the graphics chip can't quite keep up, a slightly softer picture is far easier on the eyes than missed frames.
   // Lower the resolution a little at a time, and try for more again once all has been well for a while.
-  const fit = (state.fit = { scale: 1, last: 0, lost: [], frame: 0, wait: 0, patience: 600, raised: 0, cpu: 0 });
+  const fit = (state.fit = { scale: 1, last: 0, lost: [], frame: 0, wait: 0, patience: 240, raised: 0, cpu: 0 });
   function fitResolution(time, views) {
     const rate = state.session.frameRate ?? hz, frames = ((time - fit.last) * rate) / 1000, n = ++fit.frame;
     fit.last = time;
@@ -623,7 +641,12 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     if (state.probe) return; // a stress test overloads things on purpose
     slow = fps < hz * 0.95 && fit.scale <= leastScale ? slow + 1 : 0;
     // Two bad stretches in a row, so one hitch while loading doesn't count.
-    if (slow >= 2 && rates.length && state.session) nextRate(state.session);
+    if (slow >= 2 && rates.length && state.session) return void nextRate(state.session);
+    calm = fps > hz * 0.98 && fit.scale === 1 && hz < allRates[0] ? calm + 1 : 0;
+    if (calm < enough) return;
+    enough = Math.min(enough * 2, 128);
+    rates = allRates.slice(allRates.indexOf(hz) - 1);
+    nextRate(state.session);
   }
 
   async function enterVR() {
@@ -637,7 +660,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       xr = (await multiviewTarget(session)) ?? (await plainTarget(session));
       xr.space = await session.requestReferenceSpace('local-floor');
       allRates = [...(session.supportedFrameRates ?? [])].filter((r) => r >= 72 && r <= maxHz).sort((x, y) => y - x);
-      rates = [...allRates];
+      rates = [...allRates]; enough = 8;
     } catch (e) {
       console.error('noodle: could not enter VR', e);
       report(`could not enter VR: ${e}`);
@@ -654,13 +677,16 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       requestAnimationFrame(flatLoop);
     });
     state.session = session; state.mode = xr.kind;
-    Object.assign(fit, { scale: 1, last: 0, lost: [], wait: fit.frame + 60, patience: 600, raised: 0 });
+    Object.assign(fit, { scale: 1, last: 0, lost: [], wait: fit.frame + 60, patience: 240, raised: 0 });
     status('');
     meter.reset();
     if (ui.vrButton) ui.vrButton.textContent = 'Exit VR';
     report(`VR started: ${xr.kind} ${xr.width}x${xr.height} per eye, ${session.frameRate ?? '?'} Hz`);
     session.requestAnimationFrame(xrFrame);
-    nextRate(session); // not before: a Quest only answers once frames are coming
+    // Not before: a Quest only answers once frames are coming. While meshes are still drawn whole, 90 Hz is plenty: `lighter`
+    // asks for more.
+    if (game.busy) rates = rates.filter((r) => r <= 90);
+    nextRate(session);
   }
 
   // Best case: the compositor's own two-layer texture, filled for both eyes at once with on-tile antialiasing.

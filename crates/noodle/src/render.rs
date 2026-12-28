@@ -240,15 +240,20 @@ struct Programs {
     sky: u32,
     particle: u32,
     line: u32,
+    /// Not collected yet.
+    waiting: Vec<u32>,
 }
 impl Programs {
     fn new(multiview: bool) -> Programs {
-        Programs {
+        let mut p = Programs {
             mesh: program(include_str!("shaders/mesh.vert"), include_str!("shaders/mesh.frag"), multiview),
             sky: program(include_str!("shaders/sky.vert"), include_str!("shaders/sky.frag"), multiview),
             particle: program(include_str!("shaders/particle.vert"), include_str!("shaders/particle.frag"), multiview),
             line: program(include_str!("shaders/line.vert"), include_str!("shaders/line.frag"), multiview),
-        }
+            waiting: Vec::new(),
+        };
+        p.waiting = vec![p.mesh, p.sky, p.particle, p.line];
+        p
     }
 }
 
@@ -483,7 +488,7 @@ impl Renderer {
         self.last_job += 1;
         self.jobs.insert(self.last_job, (id, shared));
         let b = pack(m);
-        host::simplify(self.last_job, b.as_ptr(), b.len());
+        host::simplify(self.last_job, shared as u32, b.as_ptr(), b.len());
         true
     }
     /// Whatever is being made for this mesh isn't wanted any more.
@@ -511,6 +516,22 @@ impl Renderer {
                 }
             }
             self.dirty = true;
+        }
+    }
+    /// Collect the headset's shaders, a few a frame, while still on the page: together they would hold up the first frame in
+    /// VR for a tenth of a second.
+    fn prepare_stereo(&mut self) {
+        let Some(p) = &mut self.stereo else { return };
+        let mut few = 3;
+        while few > 0
+            && let Some(next) = p.waiting.last()
+            && host::program_state(*next, 0) != 0
+        {
+            p.waiting.pop();
+            few -= 1;
+        }
+        if !p.waiting.is_empty() || self.painter.collect(Pass::BothEyes, few) {
+            host::keep_loading();
         }
     }
     /// The simplest version of a mesh that is no further off than this.
@@ -897,6 +918,9 @@ impl Renderer {
             }
         }
         host::state(host::SOLID);
+        if !multiview {
+            self.prepare_stereo();
+        }
         self.strokes.clear();
         host::bind_vao(0);
     }
