@@ -20,10 +20,15 @@ game needs something from the engine, add it here as a feature any game could us
 - Browser tests are in `tools/webtest` (`npm i` first; they need Chrome):
   - `noodle-shot.mjs <url> <out> flat vr mv`: look at the pictures. `mv` runs the multiview path in software Chrome, the only
     way to exercise the Quest code path without a Quest.
+  - `quest.mjs dist/<game> [--shot out.png] [--run script.js]`: the real thing over USB, with nobody wearing it. The emulator
+    is kinder than a Quest, so use this after touching how VR starts or draws. Someone has to press Allow in the headset once.
   - `noodle-live.mjs` (live updates), `noodle-chaos.mjs` (abuse; build `noodle_sandbox` first), `noodle-billiards.mjs` (momentum
     under thousands of shots; build `noodle_billiards` first).
   - `noodle-step.mjs old.wasm new.wasm`: steady physics timing. Check it after touching the solver.
 
 ## Gotchas
+- Painted looks: `look.rs` says what they are, `paint.rs` draws them, `shaders/look.glsl` is what their shaders share. Whatever a
+  shader reads per vertex or copy is numbered in both `look.glsl` and `PaintMesh::slot`. `FrameUniforms` mirrors `common.glsl`.
+- After touching them, `tools/webtest/noodle-paint.mjs` compares them with three.js and `noodle-live-paint.mjs` tests live edits.
 - GPU timer queries are illegal while a multiview framebuffer is bound: draws get dropped silently.
 - Wasm must be built with `tools/wasm.toml` (SIMD); without them physics falls back to slow plain arrays.

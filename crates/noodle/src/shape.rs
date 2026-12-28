@@ -1,5 +1,6 @@
 //! Collision shapes and the geometry between them: closest points, contact points, ray hits.
 
+use crate::heights::*;
 use crate::math::*;
 use std::rc::Rc;
 
@@ -15,6 +16,9 @@ pub struct Hull {
     /// Set when the hull is an axis-aligned box, for the fast paths.
     pub half: Option<Vec3>,
     pub half_extent: Vec3,
+    pub volume: f32,
+    /// The mean square distance of its insides from the middle, along each axis.
+    pub spread: Vec3,
 }
 #[derive(Debug)]
 pub struct Face {
@@ -24,7 +28,7 @@ pub struct Face {
 }
 
 impl Hull {
-    fn build(verts: Vec<Vec3>, loops: Vec<Vec<u16>>, half: Option<Vec3>) -> Hull {
+    fn build(verts: Vec<Vec3>, loops: Vec<Vec<u16>>, half: Option<Vec3>, volume: f32, spread: Vec3) -> Hull {
         let mut edges: Vec<(u16, u16)> = Vec::new();
         let mut edge_dirs: Vec<Vec3> = Vec::new();
         let faces = loops
@@ -46,7 +50,7 @@ impl Hull {
             })
             .collect();
         let half_extent = verts.iter().fold(Vec3::ZERO, |m, v| m.max(v.abs()));
-        Hull { verts, faces, edges, edge_dirs, half, half_extent }
+        Hull { verts, faces, edges, edge_dirs, half, half_extent, volume, spread }
     }
     pub fn cuboid(h: Vec3) -> Hull {
         let verts = (0..8)
@@ -56,7 +60,7 @@ impl Hull {
             })
             .collect();
         let loops = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
-        Hull::build(verts, loops.iter().map(|l| l.to_vec()).collect(), Some(h))
+        Hull::build(verts, loops.iter().map(|l| l.to_vec()).collect(), Some(h), 8.0 * h.x * h.y * h.z, h * h * (1.0 / 3.0))
     }
     pub fn cylinder(radius: f32, height: f32, sides: u16) -> Hull {
         let mut verts = Vec::new();
@@ -69,7 +73,32 @@ impl Hull {
             (0..sides).map(|i| (i * 2, (i + 1) % sides * 2)).map(|(a, b)| vec![a, b, b + 1, a + 1]).collect();
         loops.push((0..sides).map(|i| i * 2 + 1).collect());
         loops.push((0..sides).rev().map(|i| i * 2).collect());
-        Hull::build(verts, loops, None)
+        let r2 = radius * radius;
+        Hull::build(verts, loops, None, std::f32::consts::PI * r2 * height, vec3(r2 / 4.0, height * height / 12.0, r2 / 4.0))
+    }
+    /// A ball stretched to these half sizes, in 40 flat pieces.
+    pub fn ellipsoid(half: Vec3) -> Hull {
+        const SIDES: u16 = 10;
+        let mut verts = vec![vec3(0.0, half.y, 0.0), vec3(0.0, -half.y, 0.0)];
+        for ring in 1..4 {
+            let (r, y) = (ring as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            for i in 0..SIDES {
+                let (s, c) = (i as f32 / SIDES as f32 * std::f32::consts::TAU).sin_cos();
+                verts.push(vec3(c * r, y, -s * r) * half);
+            }
+        }
+        let at = |ring: u16, i: u16| 2 + ring * SIDES + i % SIDES;
+        let mut loops = Vec::new();
+        for i in 0..SIDES {
+            loops.push(vec![at(0, i), at(0, i + 1), 0]);
+            loops.push(vec![1, at(2, i + 1), at(2, i)]);
+            loops.extend([0, 1].map(|r| vec![at(r + 1, i), at(r + 1, i + 1), at(r, i + 1), at(r, i)]));
+        }
+        Hull::build(verts, loops, None, 4.0 / 3.0 * std::f32::consts::PI * half.x * half.y * half.z, half * half * 0.2)
+    }
+    fn scaled(&self, by: Vec3) -> Hull {
+        let loops = self.faces.iter().map(|f| f.loop_.clone()).collect();
+        Hull::build(self.verts.iter().map(|v| *v * by).collect(), loops, self.half.map(|h| h * by), self.volume * by.x * by.y * by.z, self.spread * by * by)
     }
 }
 
@@ -79,6 +108,8 @@ pub enum Shape {
     /// Along Y; `half` is half the length between the end-sphere centres.
     Capsule { half: f32, radius: f32 },
     Hull(Rc<Hull>),
+    /// A landscape. Only for bodies that nothing pushes.
+    Heights(Rc<Heights>),
 }
 
 impl Shape {
@@ -88,11 +119,39 @@ impl Shape {
     pub fn cylinder(radius: f32, height: f32) -> Shape {
         Shape::Hull(Rc::new(Hull::cylinder(radius, height, 12)))
     }
+    /// A ball stretched to this size. Has corners, so it rolls a little less smoothly than a true ball.
+    pub fn ellipsoid(size: Vec3) -> Shape {
+        Shape::Hull(Rc::new(Hull::ellipsoid(size * 0.5)))
+    }
+    /// Ground made of heights `cell` metres apart, centred on the body: `cols` of them along X, then the next row along Z.
+    /// Each square is cut in two from its +X corner to its +Z corner.
+    pub fn heights(heights: Vec<f32>, cols: usize, cell: f32) -> Shape {
+        Shape::Heights(Rc::new(Heights::new(heights, cols, cell)))
+    }
+    /// The same shape at another size. Balls and capsules pulled out of shape come back as the nearest thing: a ball turns
+    /// into an ellipsoid, and a capsule takes its thickness from the wider side.
+    pub fn scaled(&self, by: Vec3) -> Shape {
+        let by = by.abs().max(Vec3::splat(1e-4));
+        let even = (by.x - by.y).abs().max((by.x - by.z).abs()) < 1e-3 * by.x;
+        match self {
+            Shape::Sphere(r) if even => Shape::Sphere(r * by.x),
+            Shape::Sphere(r) => Shape::ellipsoid(by * (2.0 * r)),
+            Shape::Capsule { half, radius } => {
+                let r = radius * by.x.max(by.z);
+                Shape::Capsule { half: ((half + radius) * by.y - r).max(0.0), radius: r }
+            }
+            Shape::Hull(h) => Shape::Hull(Rc::new(h.scaled(by))),
+            Shape::Heights(g) => {
+                let heights = g.heights.iter().map(|h| h * by.y).collect();
+                Shape::heights(heights, g.cols, g.cell * by.x)
+            }
+        }
+    }
     /// How thick the skin around the ball's centre or the capsule's line is; nothing for things with corners.
     pub fn roundness(&self) -> f32 {
         match self {
             Shape::Sphere(r) | Shape::Capsule { radius: r, .. } => *r,
-            Shape::Hull(_) => 0.0,
+            Shape::Hull(_) | Shape::Heights(_) => 0.0,
         }
     }
     pub fn volume(&self) -> f32 {
@@ -100,10 +159,8 @@ impl Shape {
         match self {
             Shape::Sphere(r) => 4.0 / 3.0 * pi * r * r * r,
             Shape::Capsule { half, radius: r } => pi * r * r * (2.0 * half + 4.0 / 3.0 * r),
-            Shape::Hull(h) => {
-                let e = h.half_extent * 2.0;
-                e.x * e.y * e.z * if h.half.is_some() { 1.0 } else { pi / 4.0 }
-            }
+            Shape::Hull(h) => h.volume,
+            Shape::Heights(_) => 1.0,
         }
     }
     /// Diagonal inertia for a mass of 1.
@@ -120,11 +177,11 @@ impl Shape {
                 if h.half.is_some() {
                     vec3(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (1.0 / 12.0)
                 } else {
-                    let r = h.half_extent.x;
-                    let side = (3.0 * r * r + s.y * s.y) / 12.0;
-                    vec3(side, 0.5 * r * r, side)
+                    let d = h.spread;
+                    vec3(d.y + d.z, d.x + d.z, d.x + d.y)
                 }
             }
+            Shape::Heights(_) => Vec3::ONE,
         }
     }
     /// Half size of the world bounding box.
@@ -134,6 +191,10 @@ impl Shape {
             Shape::Capsule { half, radius } => r.y.abs() * *half + Vec3::splat(*radius),
             Shape::Hull(h) => {
                 let e = h.half_extent;
+                r.x.abs() * e.x + r.y.abs() * e.y + r.z.abs() * e.z
+            }
+            Shape::Heights(g) => {
+                let e = g.half();
                 r.x.abs() * e.x + r.y.abs() * e.y + r.z.abs() * e.z
             }
         }
@@ -174,6 +235,18 @@ impl Shape {
                 }
                 round(near.1, 0.0)
             }
+            // The spot straight above or below is no nearer than the nearest one.
+            Shape::Heights(g) => {
+                let gap = g.height(p.x, p.z).map_or(g.half().len() + p.len(), |h| (p.y - h.0).abs());
+                g.distance(p, gap + 0.01).unwrap_or((f32::MAX, Vec3::Y))
+            }
+        }
+    }
+    /// The same, if the surface is within `reach`. Much cheaper over a landscape.
+    pub fn distance_within(&self, p: Vec3, reach: f32) -> Option<(f32, Vec3)> {
+        match self {
+            Shape::Heights(g) => g.distance(p, reach),
+            _ => Some(self.distance(p)).filter(|d| d.0 <= reach),
         }
     }
     /// Local ray hit: distance along unit `dir` and the surface normal.
@@ -219,6 +292,7 @@ impl Shape {
                 }
                 None
             }
+            Shape::Heights(g) => g.raycast(o, dir, max),
         }
     }
 }
@@ -272,7 +346,7 @@ impl Manifold {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Pose {
     pub p: Vec3,
     pub r: Mat3,
@@ -290,6 +364,12 @@ impl Pose {
 pub fn collide(a: &Shape, pa: &Pose, b: &Shape, pb: &Pose, margin: f32) -> Option<Manifold> {
     use Shape::*;
     match (a, b) {
+        (Heights(_), Heights(_)) => None,
+        (Heights(g), _) => {
+            let patches = g.collide(pa, b, pb, margin);
+            patches.iter().min_by(|x, y| x.gap().total_cmp(&y.gap())).copied()
+        }
+        (_, Heights(_)) => collide(b, pb, a, pa, margin).map(Manifold::flipped),
         (Hull(ha), Hull(hb)) => hull_hull(ha, pa, hb, pb, margin),
         (Hull(_), _) => round_hull(b, pb, a, pa, margin).map(Manifold::flipped),
         (_, Hull(_)) => round_hull(a, pa, b, pb, margin),
@@ -313,11 +393,11 @@ fn segment(s: &Shape, p: &Pose) -> ((Vec3, Vec3), f32) {
     match s {
         Shape::Capsule { half, radius } => ((p.p - p.r.y * *half, p.p + p.r.y * *half), *radius),
         Shape::Sphere(r) => ((p.p, p.p), *r),
-        Shape::Hull(_) => ((p.p, p.p), 0.0),
+        Shape::Hull(_) | Shape::Heights(_) => ((p.p, p.p), 0.0),
     }
 }
 
-fn closest_segments((p1, q1): (Vec3, Vec3), (p2, q2): (Vec3, Vec3)) -> (Vec3, Vec3) {
+pub(crate) fn closest_segments((p1, q1): (Vec3, Vec3), (p2, q2): (Vec3, Vec3)) -> (Vec3, Vec3) {
     let (d1, d2, r) = (q1 - p1, q2 - p2, p1 - p2);
     let (a, e, f, c, b) = (d1.len2(), d2.len2(), d2.dot(r), d1.dot(r), d1.dot(d2));
     let (s, t);
@@ -516,6 +596,7 @@ pub fn riding(hull: &Shape, ph: &Pose, x: &Shape, px: &Pose, normal: Vec3, vel: 
             Shape::Sphere(r) => -r,
             Shape::Capsule { half, radius } => -l.y.abs() * half - radius,
             Shape::Hull(x) => x.verts.iter().fold(f32::MAX, |m, v| m.min(v.dot(l))),
+            Shape::Heights(_) => return None,
         };
         // The plane, as seen from the middle of `x`.
         let plane = f.d - (px.p - ph.p).dot(n);
@@ -607,7 +688,7 @@ fn clip_faces(refh: &Hull, pr: &Pose, face: usize, inc: &Hull, pi: &Pose, margin
 const MOST_POINTS: usize = 40;
 
 /// Thin a contact patch out to four corners.
-fn reduce(n: Vec3, pts: &[Contact]) -> Option<Manifold> {
+pub(crate) fn reduce(n: Vec3, pts: &[Contact]) -> Option<Manifold> {
     let count = pts.len();
     let mut m = Manifold { normal: n, ..Default::default() };
     if count <= 4 {
@@ -634,7 +715,7 @@ mod tests {
     }
     #[test]
     fn hull_normals_point_out() {
-        for h in [Hull::cuboid(vec3(1.0, 2.0, 3.0)), Hull::cylinder(1.0, 2.0, 12)] {
+        for h in [Hull::cuboid(vec3(1.0, 2.0, 3.0)), Hull::cylinder(1.0, 2.0, 12), Hull::ellipsoid(vec3(1.0, 0.5, 2.0))] {
             for f in &h.faces {
                 assert!(f.d > 0.0);
                 assert!(h.verts.iter().all(|v| v.dot(f.n) <= f.d + 1e-4));

@@ -21,6 +21,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "noodle_gallery"
+version = "0.1.0"
+dependencies = [
+ "noodle",
+]
+
+[[package]]
 name = "noodle_sandbox"
 version = "0.1.0"
 dependencies = [

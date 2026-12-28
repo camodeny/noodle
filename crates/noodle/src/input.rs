@@ -94,6 +94,14 @@ impl Hand {
     }
 }
 
+/// What the mouse did this frame, on the desktop: pixels right and down, and notches of the wheel away from the player.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mouse {
+    pub dx: f32,
+    pub dy: f32,
+    pub wheel: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Input {
     /// Where the tracking space sits in the world. Move this to move the player.
@@ -103,6 +111,10 @@ pub struct Input {
     pub hands: [Hand; 2],
     /// Desktop simulator rather than a headset.
     pub flat: bool,
+    pub mouse: Mouse,
+    /// Set this to use the mouse yourself: moving it no longer turns the head and the wheel no longer moves the hand, until
+    /// you clear it. The buttons stay trigger and grip, and the arrow keys still look around.
+    pub take_mouse: bool,
     pub(crate) head_local: Transform,
     pub(crate) fly: f32,
 }

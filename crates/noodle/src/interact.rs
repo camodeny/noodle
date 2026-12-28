@@ -4,7 +4,7 @@ use crate::app::*;
 use crate::host;
 use crate::input::*;
 use crate::math::*;
-use crate::physics::BodyKind;
+use crate::physics::*;
 use crate::render::*;
 
 const NEAR: f32 = 0.08;
@@ -38,6 +38,10 @@ impl Engine {
     pub fn held(&self, side: Side) -> Option<Entity> {
         self.focus[side as usize].holding.map(|h| h.entity)
     }
+    /// What this hand is touching, pointing at and holding.
+    pub fn focus(&self, side: Side) -> &Focus {
+        &self.focus[side as usize]
+    }
 
     pub(crate) fn interact(&mut self) {
         for side in Side::BOTH {
@@ -47,6 +51,7 @@ impl Engine {
             if self.focus[i].holding.is_some_and(|h| !self.world.contains(h.entity)) {
                 self.focus[i].holding = None;
             }
+            let may_grab = self.can_grab[i];
             if let Some(old) = self.focus[i].hover.take()
                 && let Some(m) = self.world.get_mut::<Model>(old)
             {
@@ -68,16 +73,17 @@ impl Engine {
                 continue;
             }
 
-            let near = self
-                .physics
-                .overlap_sphere(hand.grip.pos, NEAR)
-                .into_iter()
-                .filter_map(|(b, _)| self.physics.body(b).entity)
-                .find(|e| self.world.has::<Grabbable>(*e));
-            let hit = self.physics.raycast(hand.aim.pos, hand.aim.forward(), RAY, None);
+            let grabs = |b: &BodyState| b.entity.is_some_and(|e| self.world.has::<Grabbable>(e));
+            let clicks = |b: &BodyState| b.entity.is_some_and(|e| self.world.has::<Clickable>(e));
+            let near = if may_grab { self.physics.near(hand.grip.pos, NEAR, grabs) } else { Vec::new() };
+            // Sensors are see-through unless a hand can do something with them.
+            let hit = self.physics.raycast_where(hand.aim.pos, hand.aim.forward(), RAY, |b| !b.is_sensor() || grabs(b) || clicks(b));
+            let pointed = hit.filter(|h| {
+                let b = self.physics.body(h.body);
+                may_grab && grabs(b) || clicks(b)
+            });
+            let hover = near.first().copied().or(pointed).and_then(|h| h.entity);
             self.focus[i].ray_hit = hit.map(|h| (h.point, h.entity));
-            let pointed = hit.and_then(|h| h.entity);
-            let hover = near.or(pointed.filter(|e| self.world.has::<Grabbable>(*e) || self.world.has::<Clickable>(*e)));
             self.focus[i].hover = hover;
             let Some(e) = hover else { continue };
             if let Some(m) = self.world.get_mut::<Model>(e) {
@@ -87,7 +93,7 @@ impl Engine {
                 self.emit(Event::Clicked { entity: e, side });
                 self.haptic(side, 0.25, 0.02);
             }
-            if hand.squeeze.just_pressed && self.world.has::<Grabbable>(e) {
+            if may_grab && hand.squeeze.just_pressed && self.world.has::<Grabbable>(e) {
                 self.grab(side, e);
             }
         }
@@ -108,7 +114,7 @@ impl Engine {
         }
         let hand = self.input.hands[side as usize];
         let b = self.physics.body_mut(rigid.0);
-        (b.keep_awake, b.gravity) = (true, 0.0);
+        b.held = true;
         let at = Transform::new(b.pos, b.rot);
         let by_ray = !grab.snap && b.pos.distance(hand.grip.pos) > 0.35;
         let holder = if by_ray { hand.aim } else { hand.grip };
@@ -123,11 +129,13 @@ impl Engine {
         let Some(rigid) = self.world.get::<Rigid>(h.entity).copied() else { return };
         let scale = self.world.get::<Grabbable>(h.entity).map_or(1.0, |g| g.throw_scale);
         let hand = self.input.hands[side as usize];
+        // It keeps the speed of whatever the player is riding, too.
+        let along = self.player.velocity;
         let b = self.physics.body_mut(rigid.0);
-        (b.keep_awake, b.gravity) = (false, 1.0);
+        b.held = false;
         // The thing sits at the end of a lever, so a flick of the wrist counts too.
         let arm = b.pos - hand.grip.pos;
-        b.vel = (hand.velocity + hand.angular.cross(arm)) * scale;
+        b.vel = (hand.velocity + hand.angular.cross(arm)) * scale + along;
         b.ang = hand.angular;
         if b.kind != BodyKind::Dynamic {
             // Nothing would ever slow it down again.
@@ -147,8 +155,7 @@ impl Engine {
     pub(crate) fn bring_along(&mut self) {
         let (was, now) = (self.last_rig, self.input.rig);
         self.last_rig = now;
-        let turned = (now.rot * was.rot.conj()).to_rotation_vector().len();
-        if was.pos.distance(now.pos) < 0.3 && turned < 0.1 {
+        if !self.note_travel(&was) {
             return;
         }
         for side in Side::BOTH {
@@ -161,11 +168,13 @@ impl Engine {
 
     /// Steer held objects by velocity, so they still bump into the world.
     pub(crate) fn drive_held(&mut self, time_left: f32) {
+        // A platform is about to take the player along, much as it did last frame, and the hand with them.
+        let along = if self.player.carried.len() < 0.3 { self.player.carried } else { Vec3::ZERO };
         for side in Side::BOTH {
             let Some((e, target)) = self.hold_target(side) else { continue };
             let Some(rigid) = self.world.get::<Rigid>(e).copied() else { continue };
             let b = self.physics.body_mut(rigid.0);
-            b.vel = ((target.pos - b.pos) / time_left).clamp_len(40.0);
+            b.vel = ((target.pos + along - b.pos) / time_left).clamp_len(40.0);
             b.ang = ((target.rot * b.rot.conj()).to_rotation_vector() / time_left).clamp_len(60.0);
         }
     }
@@ -175,7 +184,7 @@ impl Engine {
         let look = self.input.head.forward();
         let fwd = if look.y.abs() > 0.98 { (self.input.head.rot * Vec3::Y).flat() * -look.y.signum() } else { look.flat() }.normalize();
         let side = fwd.cross(Vec3::Y);
-        if left.stick_x.hypot(left.stick_y) > 0.15 {
+        if self.player.walk && !self.player.gliding() && left.stick_x.hypot(left.stick_y) > 0.15 {
             self.input.rig.pos += (fwd * left.stick_y + side * left.stick_x) * (self.walk_speed * self.dt);
         }
         self.input.rig.pos.y += self.input.fly * self.walk_speed * self.dt;
@@ -183,7 +192,7 @@ impl Engine {
         if right.stick_x.abs() < 0.3 {
             self.moving.snap_ready = true;
         }
-        if self.moving.snap_ready && right.stick_x.abs() > 0.75 && !self.moving.aiming {
+        if self.player.turn && self.moving.snap_ready && right.stick_x.abs() > 0.75 && !self.moving.aiming {
             self.moving.snap_ready = false;
             // Turn about the head, not the middle of the play space.
             let q = Quat::rot_y(-right.stick_x.signum() * TURN);
@@ -196,6 +205,7 @@ impl Engine {
         if right.stick_y > 0.7 {
             self.moving.aiming = true;
         }
+        self.moving.aiming &= self.player.teleport;
         if self.moving.aiming {
             self.input.place();
             self.aim_teleport();
@@ -204,6 +214,7 @@ impl Engine {
                 if let Some(t) = self.moving.target.take() {
                     let head = self.input.head.pos - self.input.rig.pos;
                     self.input.rig.pos = t - head.flat();
+                    self.player.halt();
                 }
             }
         }
@@ -217,10 +228,11 @@ impl Engine {
         let mut path = vec![p];
         for _ in 0..80 {
             let step = v * 0.03;
-            let hit = self.physics.raycast(p, step.normalize(), step.len(), None);
+            let hit = self.physics.raycast_where(p, step.normalize(), step.len(), |b| !b.is_sensor());
             if let Some(h) = hit {
                 path.push(h.point);
-                if h.normal.y > 0.7 && self.physics.body(h.body).kind == BodyKind::Static {
+                let b = self.physics.body(h.body);
+                if h.normal.y > 0.7 && b.kind != BodyKind::Dynamic && !b.is_held() && b.footing != Footing::None {
                     self.moving.target = Some(h.point);
                 }
                 break;
@@ -263,7 +275,7 @@ impl Engine {
 
             // Pointing ray; on the desktop the crosshair does this job.
             let f = self.focus[i];
-            if !self.input.flat && f.holding.is_none() && !(side == Side::Right && self.moving.aiming) {
+            if self.show_lasers && !self.input.flat && f.holding.is_none() && !(side == Side::Right && self.moving.aiming) {
                 let end = f.ray_hit.map_or(hand.aim.pos + hand.aim.forward() * 1.5, |h| h.0);
                 let hot = f.hover.is_some();
                 let m = if hot { Material::glow(1.8, 1.2, 0.2) } else { Material::glow(0.25, 0.28, 0.32) };

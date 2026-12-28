@@ -1,6 +1,7 @@
 //! Particles: sparks, smoke, dust. Simulated here, drawn as camera-facing dots in a single draw call.
 
 use crate::math::*;
+use crate::mesh::pack_shade;
 
 /// How to throw out a handful of particles.
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +42,25 @@ impl Default for Burst {
     }
 }
 
+/// One glowing dot, for when a [`Burst`]'s even spray won't do. It adds light, never falls, and shrinks as it ages.
+#[derive(Clone, Copy, Debug)]
+pub struct Spark {
+    pub at: Vec3,
+    pub velocity: Vec3,
+    pub seconds: f32,
+    /// Radius, and what is left of it at the end.
+    pub size: f32,
+    pub shrink_to: f32,
+    pub drag: f32,
+    /// A screen colour.
+    pub color: Vec3,
+}
+impl Spark {
+    pub fn new(at: Vec3, velocity: Vec3, seconds: f32, size: f32, color: Vec3) -> Spark {
+        Spark { at, velocity, seconds, size, shrink_to: 0.25, drag: 0.0, color }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Particle {
     pos: Vec3,
@@ -53,9 +73,11 @@ struct Particle {
     gravity: f32,
     drag: f32,
     color: [u8; 4],
+    /// A disc that keeps its brightness to the end, not a soft dot that fades.
+    hard: bool,
 }
 
-/// What the GPU gets for each one: 20 bytes.
+/// What the GPU gets for each one: 20 bytes. A size below zero is a hard-edged disc.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Sprite {
@@ -117,8 +139,28 @@ impl Particles {
                 gravity: b.gravity,
                 drag: b.drag,
                 color: [byte(b.color.x), byte(b.color.y), byte(b.color.z), byte(b.opacity)],
+                hard: false,
             });
         }
+    }
+    /// False if there are too many already.
+    pub fn spark(&mut self, s: &Spark) -> bool {
+        if self.live.len() >= self.max {
+            return false;
+        }
+        self.live.push(Particle {
+            pos: s.at,
+            vel: s.velocity,
+            life: 1.0,
+            fade: 1.0 / s.seconds.max(0.01),
+            size: s.size,
+            grow: s.shrink_to,
+            gravity: 0.0,
+            drag: s.drag,
+            color: pack_shade(s.color, 0.0),
+            hard: true,
+        });
+        true
     }
     pub(crate) fn update(&mut self, dt: f32) {
         self.live.retain_mut(|p| {
@@ -131,10 +173,11 @@ impl Particles {
             p.vel *= 1.0 / (1.0 + p.drag * dt);
             p.pos += p.vel * dt;
             // Colours are premultiplied, so fading out is just scaling them.
-            let f = (p.life * 512.0).min(256.0) as u32;
+            let f = if p.hard { 256 } else { (p.life * 512.0).min(256.0) as u32 };
+            let size = p.size * (p.grow + (1.0 - p.grow) * p.life);
             Sprite {
                 pos: p.pos,
-                size: p.size * (p.grow + (1.0 - p.grow) * p.life),
+                size: if p.hard { -size } else { size },
                 color: p.color.map(|c| (c as u32 * f >> 8) as u8),
             }
         }));
@@ -154,5 +197,8 @@ mod tests {
         assert!(p.sprites.len() == 150 && p.sprites.iter().all(|s| s.pos.len() < 1.0));
         (0..20).for_each(|_| p.update(0.1));
         assert!(p.is_empty() && p.sprites.is_empty());
+        assert!(p.spark(&Spark::new(Vec3::ZERO, Vec3::X, 1.0, 0.02, Vec3::ONE)));
+        p.update(0.5);
+        assert!((p.sprites[0].size + 0.02 * 0.625).abs() < 1e-4 && p.sprites[0].color == [255, 255, 255, 0]);
     }
 }

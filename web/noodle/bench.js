@@ -8,6 +8,7 @@ export const TESTS = [
   { id: 5, name: 'awake physics boxes', steps: [100, 250, 500, 1000, 2000, 4000], settle: 2500 },
   { id: 6, name: 'particles', steps: [1000, 5000, 10000, 25000, 50000, 100000], settle: 3000 },
   { id: 7, name: 'full-screen see-through layers', steps: [5, 10, 20, 40, 80, 160] },
+  { id: 8, name: 'different painted meshes, standing still', steps: [100, 250, 500, 1000, 2000, 4000] },
 ];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const mid = (a) => (a.length ? [...a].sort((x, y) => x - y)[a.length >> 1] : null);
