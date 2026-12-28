@@ -35,6 +35,16 @@ const frames = (page) => page.evaluate(async () => { let n = 0; const s = window
 const errors = (page) => [...new Set(page.logs.filter((l) => /pageerror|panick|INVALID|out of bounds|unreachable|exceeded/i.test(l)))].map((l) => l.slice(0, 140)).join(' | ');
 try {
   let page = await vr();
+  // How bright the middle of the picture is, read right after the game has drawn it.
+  const bright = () => page.evaluate(() => new Promise((done) => window.noodle.state.session.requestAnimationFrame(() => {
+    const { gl } = window.noodle.state, px = new Uint8Array(64 * 64 * 4);
+    gl.readPixels((gl.drawingBufferWidth - 64) >> 1, (gl.drawingBufferHeight - 64) >> 1, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    done(px.reduce((a, v, i) => a + (i % 4 < 3 ? v : 0), 0) / (64 * 64 * 3));
+  })));
+  await page.evaluate(() => { Object.assign(window.noodle.state.curtain, { dark: 1, since: 0, steady: 0, lifting: 0 }); }); await wait(200);
+  const early = await bright(), curtains = await page.evaluate(() => window.noodle.state.curtain.dark); await wait(2500);
+  const later = await bright(), up = await page.evaluate(() => window.noodle.state.curtain.dark);
+  check('VR starts in the dark and fades in', early < 2 && curtains === 1 && later > 60 && up === 0, `brightness ${early.toFixed(0)}, then ${later.toFixed(0)}`);
   const winner = await page.evaluate(async () => {
     const got = {}, f = window.noodle, go = (k, late) => f.swapCode(`game.wasm?${k}&late=${late}`).then(() => { got[k] = f.game; });
     const a = go('older', 500); await new Promise((r) => setTimeout(r, 20)); await Promise.all([a, go('newer', 30)]);
