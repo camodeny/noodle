@@ -129,6 +129,10 @@ let mesh = render.add_painted(&Mesh::plane(0.6, 0.4));                        //
 engine.world.spawn((Transform::xyz(0.0, 0.2, -2.0), Painted::new(mesh, look).tint(hex(0xffdc67))));
 ```
 
+**Big textures.** `node tools/ktx2.mjs stuff.ktx2 6x6 a.png b.png ..` packs pictures into ASTC blocks, which stay packed on the graphics
+chip: 42 materials of 1024x1024 take 26 MB instead of 235. Load it like any picture, with `load_texture_array` if it has layers.
+Every headset reads ASTC, and so do Macs with Apple chips; most other desktops don't.
+
 Make one look for each kind of surface, not for each object. Things with the same mesh and look are one draw, whatever their
 `tint`, `glow` (light one up), `uv` (which part of the picture) and `extra` (yours, for your own shader).
 
@@ -316,5 +320,5 @@ at `engine()` and `game()`. Everything runs but the drawing. Files arrive when t
 ## Not here yet
 
 Textures and see-through `Material`s (painted looks have both), more than one lamp on painted looks, skinned animation, pictures inside
-model files, compressed textures, triangle-mesh colliders (only grids of
+model files, triangle-mesh colliders (only grids of
 heights), hinges and other joints that move (only welds), walls that stop the player, and a native Quest build.

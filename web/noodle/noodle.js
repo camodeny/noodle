@@ -14,6 +14,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   const timer = gl.getExtension('EXT_disjoint_timer_query_webgl2');
   const parallel = gl.getExtension('KHR_parallel_shader_compile');
   const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+  const astc = gl.getExtension('WEBGL_compressed_texture_astc');
 
   const state = { session: null, perf: { frames: 0, engineMs: 0 }, swaps: 0, mode: 'flat', stats: null, gl, knobs: [0, 0, 0, 0], probe: null };
   const status = (m) => { if (ui.status) ui.status.textContent = m; };
@@ -352,7 +353,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   // ---- textures -------------------------------------------------------------------------------------------------
   let loads = 0; // pictures that have arrived, so far
   function newTexture(layers, flags) {
-    const t = { tex: gl.createTexture(), target: layers > 1 ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D, layers, flags, width: 0, height: 0 };
+    const t = { tex: gl.createTexture(), target: layers > 1 || flags & 16 ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D, layers, flags, width: 0, height: 0 };
     gl.activeTexture(SCRATCH);
     gl.bindTexture(t.target, t.tex);
     const wrap = flags & 1 ? gl.REPEAT : gl.CLAMP_TO_EDGE, flat = flags & 8 ? gl.NEAREST : gl.LINEAR;
@@ -362,7 +363,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     gl.texParameteri(t.target, gl.TEXTURE_MIN_FILTER, flags & 4 ? flat : flags & 8 ? gl.NEAREST_MIPMAP_LINEAR : gl.LINEAR_MIPMAP_LINEAR);
     if (aniso && !(flags & 12)) gl.texParameteri(t.target, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 4);
     // Until the real thing arrives: one see-through texel.
-    if (layers > 1) gl.texImage3D(t.target, 0, gl.RGBA8, 1, 1, layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(layers * 4));
+    if (t.target === gl.TEXTURE_2D_ARRAY) gl.texImage3D(t.target, 0, gl.RGBA8, 1, 1, layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(layers * 4));
     else gl.texImage2D(t.target, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     return t;
   }
@@ -381,10 +382,34 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     if (!(t.flags & 4)) gl.generateMipmap(t.target);
     loads++;
   }
+  /// A KTX2 file of ASTC blocks, with its smaller versions and all its layers. It stays compressed on the graphics chip.
+  function fillCompressed(t, data, path) {
+    const v = new DataView(data), u32 = (o) => v.getUint32(o, true), kind = u32(12) - 157;
+    const [width, height, , layers, faces, levels, packing] = [20, 24, 28, 32, 36, 40, 44].map(u32);
+    if (v.getUint32(0) !== 0xab4b5458 || kind < 0 || kind > 27 || packing || faces !== 1) throw new Error(`${path}: only plain ASTC is read from .ktx2 files`);
+    if (!astc) throw new Error(`${path}: this device can't read ASTC pictures`);
+    if (Math.max(1, layers) > 1 && t.target !== gl.TEXTURE_2D_ARRAY) throw new Error(`${path}: has layers, so load it with load_texture_array`);
+    const format = (kind & 1 && t.flags & 2 ? 0x93d0 : 0x93b0) + (kind >> 1), n = Math.max(1, layers), array = t.target === gl.TEXTURE_2D_ARRAY;
+    gl.activeTexture(SCRATCH);
+    gl.bindTexture(t.target, t.tex);
+    for (let i = 0; i < levels; i++) {
+      const w = Math.max(1, width >> i), h = Math.max(1, height >> i), blocks = new Uint8Array(data, Number(v.getBigUint64(80 + i * 24, true)), Number(v.getBigUint64(88 + i * 24, true)));
+      if (array) gl.compressedTexImage3D(t.target, i, format, w, h, n, 0, blocks);
+      else gl.compressedTexImage2D(t.target, i, format, w, h, 0, blocks);
+    }
+    gl.texParameteri(t.target, gl.TEXTURE_MAX_LEVEL, levels - 1);
+    Object.assign(t, { width, height });
+    loads++;
+  }
   async function loadPicture(t, layer) {
     const turn = ++asked, path = t.paths[layer];
     const res = await fetch(assets + path, { cache: 'no-store' });
     if (!res.ok) throw new Error(`${path}: ${res.status}`);
+    if (path.endsWith('.ktx2')) {
+      const data = await res.arrayBuffer();
+      if (isLatest(`picture ${layer} ${t.key}`, turn) && !t.gone) fillCompressed(t, data, path);
+      return;
+    }
     // The colours exactly as painted: no profile conversion, and nothing multiplied by alpha.
     const image = await createImageBitmap(await res.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
     if (isLatest(`picture ${layer} ${t.key}`, turn) && !t.gone) {
