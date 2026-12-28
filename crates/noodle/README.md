@@ -40,6 +40,23 @@ node noodle-live-paint.mjs        # edits pictures, looks and models while the g
   unchanged contacts are reused. `tools/webtest/noodle-step.mjs old.wasm new.wasm` compares two builds steadily.
 - **Few calls.** About 150 WebGL calls for the sandbox.
 
+## On a Quest 3
+
+Measured in VR over USB with `tools/webtest/quest.mjs` (Quest Browser 158, multiview with 4x MSAA, full resolution, 120 Hz).
+The sandbox, billiards and the gallery hold 120 fps with 0.3 to 0.4 ms of engine time a frame. What `noodle_bench` got to:
+
+| | about 120 fps up to | then |
+|---|---|---|
+| Triangles | 1M | 2M: 93 fps |
+| Moving objects | 20,000 | 50,000: 70 fps |
+| Different meshes in view | 500 | 1,000: 114 fps, 2,000: 67 fps |
+| The same, painted and still | 500 | 1,000: 115 fps, 2,000: 66 fps |
+| Awake, touching physics boxes | 500 | 1,000: 109 fps, 2,000: 96 fps, 4,000: 22 fps |
+| Particles | 100,000 | not tried |
+| Full-screen see-through layers | 40 | 80: 85 fps |
+
+The graphics chip gives out first in all of these but physics.
+
 ## Measured (M1 Pro, headless Chrome, emulated Quest, 3360x1760)
 
 Engine CPU time per frame. "4x slower CPU" is Chrome's throttling, a rough stand-in for a headset, not a headset.
@@ -278,5 +295,4 @@ at `engine()` and `game()`. Everything runs but the drawing. Files arrive when t
 
 Textures and see-through `Material`s (painted looks have both), more than one lamp on painted looks, skinned animation, pictures inside
 model files, compressed textures, triangle-mesh colliders (only grids of
-heights), hinges and other joints that move (only welds), walls that stop the player, a native Quest build, and anything that
-has only been seen on a real headset.
+heights), hinges and other joints that move (only welds), walls that stop the player, and a native Quest build.

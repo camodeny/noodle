@@ -535,7 +535,6 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       xr = (await multiviewTarget(session)) ?? (await plainTarget(session));
       xr.space = await session.requestReferenceSpace('local-floor');
       rates = [...(session.supportedFrameRates ?? [])].filter((r) => r >= 72 && r <= maxHz).sort((x, y) => y - x);
-      await nextRate(session);
     } catch (e) {
       console.error('noodle: could not enter VR', e);
       report(`could not enter VR: ${e}`);
@@ -557,6 +556,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     if (ui.vrButton) ui.vrButton.textContent = 'Exit VR';
     report(`VR started: ${xr.kind} ${xr.width}x${xr.height} per eye, ${session.frameRate ?? '?'} Hz`);
     session.requestAnimationFrame(xrFrame);
+    nextRate(session); // not before: a Quest only answers once frames are coming
   }
 
   // Best case: the compositor's own two-layer texture, filled for both eyes at once with on-tile antialiasing.

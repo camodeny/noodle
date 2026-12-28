@@ -20,7 +20,15 @@ async function vr() {
   page.on('console', (m) => page.logs.push(m.text())); page.on('pageerror', (e) => page.logs.push('pageerror ' + e.message));
   await page.goto('http://localhost:8797/?emulate', { waitUntil: 'load' });
   await page.waitForFunction(() => document.getElementById('loading').classList.contains('hidden'));
-  await page.evaluate(() => window.noodle.enterVR()); await wait(700);
+  // Like a real Quest: a new refresh rate is only answered once frames are being drawn.
+  await page.evaluate(() => {
+    const { updateTargetFrameRate: change, requestAnimationFrame: ask } = XRSession.prototype;
+    let drawing; const frames = new Promise((r) => { drawing = r; });
+    XRSession.prototype.requestAnimationFrame = function (f) { drawing(); return ask.call(this, f); };
+    XRSession.prototype.updateTargetFrameRate = function (hz) { return frames.then(() => change.call(this, hz)); };
+  });
+  const started = await page.evaluate(() => Promise.race([window.noodle.enterVR().then(() => true), new Promise((r) => setTimeout(() => r(false), 5000))])); await wait(700);
+  if (!started) throw new Error('VR never started');
   return page;
 }
 const frames = (page) => page.evaluate(async () => { let n = 0; const s = window.noodle.state.session, g = window.noodle.game, f = g.frame; g.frame = (t) => { f(t); n++; }; await new Promise((r) => setTimeout(r, 500)); g.frame = f; return s ? n : -1; });
