@@ -55,11 +55,13 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     const mem = () => { views(); return u8; };
     const text = (p, n) => new TextDecoder().decode(mem().subarray(p, p + n));
     const pending = [], levels = [];
-    // Meshes are simplified by a second copy of the game in a worker, on a core of its own, so frames keep coming.
-    let helper = null;
+    // Meshes are simplified by more copies of the game in workers, on cores of their own, so frames keep coming.
+    const helpers = [];
+    let turn = 0, unfinished = 0;
     const help = () => {
       const url = URL.createObjectURL(new Blob([`(${simplifier})()`], { type: 'text/javascript' }));
-      helper = new Worker(url);
+      const helper = new Worker(url);
+      helpers.push(helper);
       URL.revokeObjectURL(url);
       helper.onmessage = (e) => levels.push(e.data);
       helper.onerror = (e) => console.error('noodle: simplifying meshes failed:', e.message);
@@ -84,6 +86,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
           const { job, out } = levels.shift(), at = ex.noodle_alloc(out.length);
           mem().set(out, at);
           ex.noodle_levels(job);
+          if (!--unfinished) lighter();
         }
         ex.noodle_frame(now);
       },
@@ -96,7 +99,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       },
       save() { const n = ex.noodle_save(); const p = ex.noodle_blob(); return mem().slice(p, p + n); },
       // Pictures stay for the next build, which most likely wants them again.
-      dispose() { owned.forEach((f) => f()); borrowed.forEach((t) => t.users--); helper?.terminate(); },
+      dispose() { owned.forEach((f) => f()); borrowed.forEach((t) => t.users--); helpers.forEach((h) => h.terminate()); },
       picture(t, i) { self.waiting++; return loadPicture(t, i).catch((e) => status(String(e))).finally(() => self.waiting--); },
     };
     self.imports = {
@@ -145,9 +148,10 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       },
       draw(count, type, first, instances) { gl.drawElementsInstanced(gl.TRIANGLES, count, type, first, instances); },
       simplify(job, p, n) {
-        if (!helper) help();
+        if (helpers.length < 2) help();
         const mesh = mem().slice(p, p + n);
-        helper.postMessage({ job, mesh }, [mesh.buffer]);
+        unfinished++;
+        helpers[turn++ % helpers.length].postMessage({ job, mesh }, [mesh.buffer]);
       },
       delete(id) {
         owned.get(id)?.(); owned.delete(id);
@@ -552,12 +556,18 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
 
   // Start at the headset's highest refresh rate. If the game can't hold it, a steady lower rate looks far better than
   // a high one with dropped frames, so step down.
-  let rates = [], hz = 0, slow = 0;
+  let rates = [], allRates = [], hz = 0, slow = 0;
   async function nextRate(session) {
     if (!rates.length) return;
     hz = rates.shift(); slow = 0;
     await session.updateTargetFrameRate(hz).catch((e) => report(`${hz} Hz refused: ${e}`));
     report(`asked for ${hz} Hz, running at ${session.frameRate ?? '?'} Hz`);
+  }
+  // The meshes have their simpler versions now, so a rate that was too much while loading may be fine after all.
+  function lighter() {
+    if (!state.session || state.probe || !(hz < allRates[0])) return;
+    rates = [...allRates];
+    nextRate(state.session);
   }
   function holdRate(fps) {
     if (state.probe) return; // a stress test overloads things on purpose
@@ -576,7 +586,8 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       await gl.makeXRCompatible();
       xr = (await multiviewTarget(session)) ?? (await plainTarget(session));
       xr.space = await session.requestReferenceSpace('local-floor');
-      rates = [...(session.supportedFrameRates ?? [])].filter((r) => r >= 72 && r <= maxHz).sort((x, y) => y - x);
+      allRates = [...(session.supportedFrameRates ?? [])].filter((r) => r >= 72 && r <= maxHz).sort((x, y) => y - x);
+      rates = [...allRates];
     } catch (e) {
       console.error('noodle: could not enter VR', e);
       report(`could not enter VR: ${e}`);

@@ -47,7 +47,8 @@ The sandbox, billiards and the gallery hold 120 fps with 0.3 to 0.4 ms of engine
 
 | | about 120 fps up to | then |
 |---|---|---|
-| Triangles | 1M | 2M: 93 fps |
+| Triangles in the scene, of detailed meshes | 80M, the most tried | |
+| Triangles drawn, with `render.detail` at 0 | 1M | 2M: 92 fps |
 | Moving objects | 20,000 | 50,000: 70 fps |
 | Different meshes in view | 500 | 1,000: 114 fps, 2,000: 67 fps |
 | The same, painted and still | 500 | 1,000: 115 fps, 2,000: 66 fps |
@@ -99,8 +100,8 @@ even out of sight. So the engine avoids sending those that show nothing. Every m
 of up to 2,048, and each patch gets simpler versions of itself (`detail.rs`). Every frame, each patch in sight is drawn with the
 simplest version that nowhere looks more than `render.detail` pixels off: 1 to begin with, 0 for every triangle always.
 
-- It happens by itself for meshes from `add_mesh` and `add_painted`, in the background, on a core of its own. Until a mesh is
-  done it is drawn whole. `replace_painted` meshes, swarms and meshes with `bounds` of their own are always drawn whole.
+- It happens by itself for meshes from `add_mesh` and `add_painted`, in the background, on two cores of their own. Until a mesh is
+  done it is drawn whole. When all are, the headset's highest refresh rate gets another try. `replace_painted` meshes, swarms and meshes with `bounds` of their own are always drawn whole.
 - Vertices stay as they are, so shaders, wind and pictures work the same on every version.
 - Cards of grass and leaves can't be simplified: they are two triangles each already. They only get skipped out of sight.
 - One mesh drawn many times has one level for each copy, not for each patch.
