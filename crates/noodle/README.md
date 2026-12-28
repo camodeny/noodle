@@ -36,6 +36,8 @@ node noodle-live-paint.mjs        # edits pictures, looks and models while the g
 - **No hitches.** Shaders compile in the background, the headset's versions too, before you put it on.
 - **Resolution that gives way before frames do.** When the graphics chip can't keep up, the picture gets up to a quarter smaller
   each way, a little at a time, and sharp again once there is room. `leastScale` in `startNoodle` is the limit; 1 turns it off.
+- **VR fades in.** Graphics drivers stumble over every shader the first time it is used in VR. That happens behind black, until
+  frames come steadily: half a second to a second and a half. `fadeIn` in `startNoodle` is how long the fade takes; 0 turns it off.
 - **Highest refresh rate it can hold.** Up to 120 Hz, but no more than 90 while meshes are still being simplified. It steps down if
   a softer picture isn't enough, and tries the next rate up after a while without trouble.
 - **Nothing for the first time in the middle of a game.** The headset's shaders are ready before the loading screen goes, and are

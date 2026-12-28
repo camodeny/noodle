@@ -139,7 +139,7 @@ export async function openOnQuest(folder, { query = '', show = () => {} } = {}) 
         for (let i = 0; i < 40 && !(await evaluate("document.visibilityState === 'visible'")); i++) await wait(500);
         await wait(500);
         await evaluate('void noodle.enterVR()');
-        for (let i = 0; i < 40; i++) { await wait(500); if (await evaluate('!!noodle.state.session && noodle.state.perf.frames > 0')) return; }
+        for (let i = 0; i < 40; i++) { await wait(500); if (await evaluate('!!noodle.state.session && noodle.state.perf.frames > 0 && !noodle.state.curtain?.dark')) return; }
         throw new Error('VR never started: ' + log.slice(-4).join('\n'));
       },
       shot(file) { fs.writeFileSync(file, execFileSync('adb', ['exec-out', 'screencap', '-p'], { maxBuffer: 1 << 28 })); },

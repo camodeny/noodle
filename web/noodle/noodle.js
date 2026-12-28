@@ -5,7 +5,7 @@
 
 const VIEWS = 8, HEAD = 56, HANDS = 64, MOUSE = 88;
 
-export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmUrl, dev = false, xrScale = 1, leastScale = 0.75, maxHz = 120, mvTest = false }) {
+export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmUrl, dev = false, xrScale = 1, leastScale = 0.75, fadeIn = 0.6, maxHz = 120, mvTest = false }) {
   const gl = canvas.getContext('webgl2', {
     xrCompatible: true, antialias: true, alpha: false, stencil: false, powerPreference: 'high-performance',
   });
@@ -558,6 +558,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     state.perf.frames++; state.perf.engineMs += ms;
     meter.add(t0, ms); fit.cpu = ms;
     if (repaint.size || game.answers) setTimeout(between);
+    if (cloths.some((c) => c && !finish(c, false))) game.compiling = true;
     if (!ready && !game.waiting && !game.compiling) { ready = true; ui.loading?.classList.add('hidden'); }
   }
 
@@ -631,6 +632,32 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     }
     for (const v of views) v.requestViewportScale?.(state.probe ? 1 : fit.scale);
   }
+  // VR starts in the dark. The graphics driver stumbles over each shader the first time it is used there, so the game is
+  // drawn behind a black curtain until frames come steadily, and then fades in.
+  const curtain = (state.curtain = { dark: 0, since: 0, last: 0, steady: 0, lifting: 0 });
+  const cloth = (both) => compile(
+    `#version 300 es\n${both ? '#extension GL_OVR_multiview2 : require\nlayout(num_views=2) in;\n' : ''}void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }`,
+    '#version 300 es\nprecision mediump float;\nuniform float dark;\nout vec4 color;\nvoid main() { color = vec4(0.0, 0.0, 0.0, dark); }');
+  const cloths = fadeIn ? [cloth(false), multiviewExt && cloth(true)] : [];
+  function drawCurtain(time) {
+    if (!curtain.dark) return;
+    curtain.since ||= time;
+    const gap = time - curtain.last, period = 1000 / (state.session.frameRate || 72), age = time - curtain.since;
+    curtain.last = time;
+    curtain.steady = gap < period * 1.5 ? curtain.steady + gap : 0;
+    // A quarter of a second without trouble will do, and nobody waits longer than a second and a half.
+    if (!curtain.lifting && ((age > 500 && curtain.steady > 250) || age > 1500)) curtain.lifting = time;
+    const t = curtain.lifting ? Math.min(1, (time - curtain.lifting) / (fadeIn * 1000)) : 0;
+    curtain.dark = 1 - t * t * (3 - 2 * t);
+    const o = cloths[target.multiview ? 1 : 0];
+    if (!curtain.dark || finish(o, true) !== 1) return void (curtain.dark = 0);
+    game.imports.state(1 | 4 | 8 | 16); // blend, both sides, leave depth alone, over everything
+    gl.useProgram((was.program = o).program);
+    gl.uniform1f((o.dark ??= gl.getUniformLocation(o.program, 'dark')), curtain.dark);
+    game.imports.bind_vao(0);
+    for (const v of target.viewports) { gl.viewport(v.x, v.y, v.width, v.height); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+    game.imports.state(0);
+  }
   // The meshes have their simpler versions now, so a rate that was too much while loading may be fine after all.
   function lighter() {
     if (!state.session || state.probe || !(hz < allRates[0])) return;
@@ -682,6 +709,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     meter.reset();
     if (ui.vrButton) ui.vrButton.textContent = 'Exit VR';
     report(`VR started: ${xr.kind} ${xr.width}x${xr.height} per eye, ${session.frameRate ?? '?'} Hz`);
+    Object.assign(curtain, { dark: fadeIn ? 1 : 0, since: 0, steady: 0, lifting: 0 });
     session.requestAnimationFrame(xrFrame);
     // Not before: a Quest only answers once frames are coming. While meshes are still drawn whole, 90 Hz is plenty: `lighter`
     // asks for more.
@@ -800,6 +828,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     xr.begin(pose);
     d[3] = target.multiview ? 1 : 0;
     runFrame(time);
+    drawCurtain(time);
     xr.end();
   }
 

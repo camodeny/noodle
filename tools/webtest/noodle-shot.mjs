@@ -23,6 +23,7 @@ for (const mode of modes) {
     await page.evaluate(async () => {
       window.noodleXrDevice.stereoEnabled = true;
       await window.noodle.enterVR();
+      while (window.noodle.state.curtain.dark) await new Promise((r) => setTimeout(r, 50)); // it fades in
     });
     await wait(1500);
     await page.screenshot({ path: `${out}-vr.png` });
