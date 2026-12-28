@@ -34,7 +34,11 @@ node noodle-live-paint.mjs        # edits pictures, looks and models while the g
 - **Work only when needed.** The shadow map redraws only when a caster moves (30 times a second if one sways); resting
   bodies sleep.
 - **No hitches.** Shaders compile in the background, the headset's versions too, before you put it on.
-- **Highest refresh rate it can hold.** Starts at the headset's maximum (up to 120 Hz) and steps down if frames drop.
+- **Resolution that gives way before frames do.** When the graphics chip can't keep up, the picture gets up to a quarter smaller
+  each way, a little at a time, and sharp again once there is room. `leastScale` in `startNoodle` is the limit; 1 turns it off.
+- **Highest refresh rate it can hold.** Starts at the headset's maximum (up to 120 Hz) and steps down if even that isn't enough.
+- **Nothing for the first time in the middle of a game.** Shaders are warmed up one a frame, and canvases that change are painted
+  between frames, one at a time.
   `?hz=90` sets a lower ceiling, which saves battery.
 - **Physics four pairs at a time.** Contacts are solved in SIMD blocks of four pairs that share no moving body, and
   unchanged contacts are reused. `tools/webtest/noodle-step.mjs old.wasm new.wasm` compares two builds steadily.

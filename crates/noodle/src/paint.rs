@@ -125,6 +125,8 @@ struct LookSlot {
     /// What the shader was built for.
     variant: String,
     programs: [Program; 3],
+    /// In which passes it has been drawn with.
+    warm: [bool; 3],
 }
 
 /// Where the sun's shadows are being drawn.
@@ -259,7 +261,10 @@ impl LookSlot {
         let p = &mut self.programs[pass as usize];
         if p.next != 0 {
             match host::program_state(p.next, 0) {
-                host::PROGRAM_READY => *p = Program { live: p.next, ..Default::default() },
+                host::PROGRAM_READY => {
+                    *p = Program { live: p.next, ..Default::default() };
+                    self.warm[pass as usize] = false;
+                }
                 host::PROGRAM_BROKEN => (p.next, p.broken) = (0, true),
                 _ => {}
             }
@@ -560,6 +565,7 @@ impl Painter {
     fn wear(&mut self, look: u32, pass: Pass, extra: u32) -> bool {
         let l = &mut self.looks[look as usize];
         let Some(program) = l.program(&self.sources, pass) else { return false };
+        l.warm[pass as usize] = true;
         host::use_program(program);
         host::state(if pass == Pass::Shadow { l.state() & host::BOTH_SIDES } else { l.state() | extra });
         host::bind_uniform_buffer(1, l.uniforms);
@@ -591,6 +597,20 @@ impl Painter {
         }
         *(if pass == Pass::Shadow { &mut self.shadow_draws } else { &mut self.draws }) = draws;
         complete
+    }
+
+    /// The first draw with a shader takes a few milliseconds more than the next. Get those over with one a frame, before the
+    /// game needs them.
+    pub fn warm_up(&mut self, pass: Pass) {
+        let cold = (0..self.looks.len()).find(|i| {
+            let (l, p) = (&self.looks[*i], self.looks[*i].programs[pass as usize]);
+            !l.warm[pass as usize] && !p.broken && p.live + p.next != 0
+        });
+        if let Some(i) = cold
+            && self.wear(i as u32, pass, 0)
+        {
+            host::draw_nowhere();
+        }
     }
 
     /// Fill everything still empty with a look that needs no mesh.
@@ -678,7 +698,7 @@ impl Renderer {
                 None
             });
         }
-        let mut slot = LookSlot { look, uniforms: host::create_buffer(), stale: true, variant: String::new(), programs: Default::default() };
+        let mut slot = LookSlot { look, uniforms: host::create_buffer(), stale: true, variant: String::new(), programs: Default::default(), warm: [false; 3] };
         slot.compile_all(&p.sources);
         p.looks.push(slot);
         LookId(p.looks.len() as u32 - 1)

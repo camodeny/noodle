@@ -38,6 +38,7 @@ mod sys {
         pub safe fn view_width() -> f32;
         pub safe fn view_height() -> f32;
         pub safe fn draw_fullscreen();
+        pub safe fn draw_nowhere();
         pub safe fn create_shadow_map(size: u32) -> u32;
         pub safe fn begin_shadow(id: u32, size: u32);
         pub safe fn end_shadow(id: u32);
@@ -83,6 +84,7 @@ mod sys {
     pub fn view_width() -> f32 { 1280.0 }
     pub fn view_height() -> f32 { 720.0 }
     pub fn draw_fullscreen() {}
+    pub fn draw_nowhere() {}
     pub fn create_shadow_map(size: u32) -> u32 { 1 }
     pub fn begin_shadow(id: u32, size: u32) {}
     pub fn end_shadow(id: u32) {}
