@@ -599,14 +599,31 @@ impl Painter {
         complete
     }
 
+    /// A look whose shader for this pass has never been drawn with.
+    pub fn cold(&self, pass: Pass) -> Option<usize> {
+        (self.looks.iter()).position(|l| {
+            let p = l.programs[pass as usize];
+            !l.warm[pass as usize] && !p.broken && p.live + p.next != 0
+        })
+    }
+    /// Collect up to `few` shaders that were compiling for a pass. True if there are more.
+    pub fn collect(&mut self, pass: Pass, mut few: u32) -> bool {
+        for l in &mut self.looks {
+            if l.programs[pass as usize].next == 0 {
+                continue;
+            }
+            if few == 0 {
+                return true;
+            }
+            l.program(&self.sources, pass);
+            few -= 1;
+        }
+        false
+    }
     /// The first draw with a shader takes a few milliseconds more than the next. Get those over with one a frame, before the
     /// game needs them.
     pub fn warm_up(&mut self, pass: Pass) {
-        let cold = (0..self.looks.len()).find(|i| {
-            let (l, p) = (&self.looks[*i], self.looks[*i].programs[pass as usize]);
-            !l.warm[pass as usize] && !p.broken && p.live + p.next != 0
-        });
-        if let Some(i) = cold
+        if let Some(i) = self.cold(pass)
             && self.wear(i as u32, pass, 0)
         {
             host::draw_nowhere();
@@ -664,7 +681,10 @@ impl Painter {
         // Not the vertex array that happens to be bound: those keep the buffer they had, which stays the same one.
         host::bind_vao(0);
         host::bind_buffer(host::ELEMENT_ARRAY_BUFFER, m.indices);
-        if m.index_type == host::UNSIGNED_SHORT {
+        if made.indices.is_empty() {
+            // The page kept them, already the right size.
+            host::buffer_answer(host::ELEMENT_ARRAY_BUFFER, host::STATIC_DRAW);
+        } else if m.index_type == host::UNSIGNED_SHORT {
             let short: Vec<u16> = made.indices.iter().map(|i| *i as u16).collect();
             let b = host::bytes(&short);
             host::buffer_data(host::ELEMENT_ARRAY_BUFFER, b.as_ptr(), b.len(), host::STATIC_DRAW);

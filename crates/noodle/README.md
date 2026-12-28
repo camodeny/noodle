@@ -36,8 +36,10 @@ node noodle-live-paint.mjs        # edits pictures, looks and models while the g
 - **No hitches.** Shaders compile in the background, the headset's versions too, before you put it on.
 - **Resolution that gives way before frames do.** When the graphics chip can't keep up, the picture gets up to a quarter smaller
   each way, a little at a time, and sharp again once there is room. `leastScale` in `startNoodle` is the limit; 1 turns it off.
-- **Highest refresh rate it can hold.** Starts at the headset's maximum (up to 120 Hz) and steps down if even that isn't enough.
-- **Nothing for the first time in the middle of a game.** Shaders are warmed up one a frame, and canvases that change are painted
+- **Highest refresh rate it can hold.** Up to 120 Hz, but no more than 90 while meshes are still being simplified. It steps down if
+  a softer picture isn't enough, and tries the next rate up after a while without trouble.
+- **Nothing for the first time in the middle of a game.** The headset's shaders are ready before the loading screen goes, and are
+  warmed up one a frame, and canvases that change are painted
   between frames, one at a time.
   `?hz=90` sets a lower ceiling, which saves battery.
 - **Physics four pairs at a time.** Contacts are solved in SIMD blocks of four pairs that share no moving body, and
@@ -105,7 +107,7 @@ of up to 2,048, and each patch gets simpler versions of itself (`detail.rs`). Ev
 simplest version that nowhere looks more than `render.detail` pixels off: 1 to begin with, 0 for every triangle always.
 
 - It happens by itself for meshes from `add_mesh` and `add_painted`, in the background, on two cores of their own. Until a mesh is
-  done it is drawn whole. When all are, the headset's highest refresh rate gets another try. `replace_painted` meshes, swarms and meshes with `bounds` of their own are always drawn whole.
+  done it is drawn whole. When all are, the headset goes to its highest refresh rate. `replace_painted` meshes, swarms and meshes with `bounds` of their own are always drawn whole.
 - Vertices stay as they are, so shaders, wind and pictures work the same on every version.
 - Cards of grass and leaves can't be simplified: they are two triangles each already. They only get skipped out of sight.
 - One mesh drawn many times has one level for each copy, not for each patch.

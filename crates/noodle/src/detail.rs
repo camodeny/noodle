@@ -646,11 +646,12 @@ fn unpack(b: &[u8]) -> Mesh {
     m.indices = (at..at + count).map(word).collect();
     m
 }
-/// What the worker does: a packed mesh in, its packed detail out.
+/// What the worker does: a packed mesh in, its packed detail out. The page may keep the indices, which come last and are most
+/// of it, and pass on the rest: `noodle.js` counts on the fourth word being how many there are.
 pub fn work(b: &[u8]) -> Vec<u8> {
     let d = detail(&unpack(b));
     let each = d.patches.first().map_or(0, |p| p.levels.len());
-    let mut out = bytes(&[d.patches.len() as u32, d.levels.len() as u32, each as u32]).to_vec();
+    let mut out = bytes(&[d.patches.len() as u32, d.levels.len() as u32, each as u32, d.indices.len() as u32]).to_vec();
     out.extend_from_slice(bytes(&d.levels));
     for p in &d.patches {
         out.extend_from_slice(bytes(&[p.center.x, p.center.y, p.center.z, p.radius]));
@@ -661,11 +662,11 @@ pub fn work(b: &[u8]) -> Vec<u8> {
 }
 pub(crate) fn read(b: &[u8]) -> Detail {
     let words: Vec<u32> = b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-    if words.len() < 3 {
+    if words.len() < 4 {
         return Detail::default();
     }
     let (patches, levels, each) = (words[0], words[1] as usize, words[2] as usize);
-    let mut at = 3;
+    let mut at = 4;
     let mut take = |n: usize| {
         at += n;
         &words[at - n..at]

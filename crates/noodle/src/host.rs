@@ -24,7 +24,9 @@ mod sys {
         pub safe fn bind_vao(v: u32);
         pub safe fn attrib(loc: u32, size: u32, ty: u32, normalized: u32, stride: u32, offset: usize, divisor: u32);
         pub safe fn draw(count: u32, index_type: u32, first_byte: usize, instances: u32);
-        pub safe fn simplify(job: u32, ptr: *const u8, len: usize);
+        pub safe fn simplify(job: u32, all: u32, ptr: *const u8, len: usize);
+        pub safe fn buffer_answer(target: u32, usage: u32);
+        pub safe fn keep_loading();
         pub safe fn delete(id: u32);
         pub safe fn create_texture(flags: u32) -> u32;
         pub safe fn load_texture(paths: *const u8, len: usize, flags: u32) -> u32;
@@ -70,7 +72,9 @@ mod sys {
     pub fn bind_vao(v: u32) {}
     pub fn attrib(loc: u32, size: u32, ty: u32, normalized: u32, stride: u32, offset: usize, divisor: u32) {}
     pub fn draw(count: u32, index_type: u32, first_byte: usize, instances: u32) {}
-    pub fn simplify(job: u32, ptr: *const u8, len: usize) {}
+    pub fn simplify(job: u32, all: u32, ptr: *const u8, len: usize) {}
+    pub fn buffer_answer(target: u32, usage: u32) {}
+    pub fn keep_loading() {}
     pub fn delete(id: u32) {}
     pub fn create_texture(flags: u32) -> u32 { 1 }
     pub fn load_texture(paths: *const u8, len: usize, flags: u32) -> u32 { 1 }
