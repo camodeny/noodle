@@ -873,6 +873,7 @@ impl Renderer {
             self.stats.draws += 1;
             // See-through things go last.
             self.painter.draw(pass, true, &mut self.stats);
+            self.painter.warm_up(pass);
             if self.strokes.is_empty() && sprites.is_empty() {
                 continue;
             }

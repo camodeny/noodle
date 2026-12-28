@@ -5,7 +5,7 @@
 
 const VIEWS = 8, HEAD = 56, HANDS = 64, MOUSE = 88;
 
-export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmUrl, dev = false, xrScale = 1, maxHz = 120, mvTest = false }) {
+export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmUrl, dev = false, xrScale = 1, leastScale = 0.75, maxHz = 120, mvTest = false }) {
   const gl = canvas.getContext('webgl2', {
     xrCompatible: true, antialias: true, alpha: false, stencil: false, powerPreference: 'high-performance',
   });
@@ -39,6 +39,14 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     const { instance, module } = await WebAssembly.instantiateStreaming(res, { host: host.imports });
     host.attach(instance.exports, module);
     return host;
+  }
+
+  const repaint = new Map(); // textures to paint again
+  function between() {
+    const [next] = repaint;
+    if (!next) return;
+    repaint.delete(next[0]);
+    if (!next[0].gone) paintTexture(next[0], ...next[1]);
   }
 
   function createHost() {
@@ -156,7 +164,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       delete(id) {
         owned.get(id)?.(); owned.delete(id);
         const t = borrowed.get(id);
-        if (t && !--t.users) { pictures.delete(t.key); t.gone = true; freeTexture(t); }
+        if (t && !--t.users) { pictures.delete(t.key); freeTexture(t); }
         borrowed.delete(id);
         objects[id] = null; spare.push(id);
       },
@@ -178,10 +186,13 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       texture_pixels(id, w, h, p) {
         fillTexture(objects[id], w, h, mem().slice(p, p + w * h * 4));
       },
+      // The first time at once. After that it can wait for the gap between two frames: `between` takes one at a time, and
+      // only the latest of each.
       texture_canvas(id, w, h, p, n) {
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-        fillTexture(objects[id], w, h, paintCanvas(w, h, text(p, n)));
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); // array textures refuse it
+        const t = objects[id], ops = text(p, n);
+        if (!t.width) return paintTexture(t, w, h, ops);
+        repaint.delete(t);
+        repaint.set(t, [w, h, ops]);
       },
       measure_text(fp, fn, p, n) { const c = pad(); c.font = text(fp, fn); return c.measureText(text(p, n)).width; },
       bind_texture(unit, id) {
@@ -197,6 +208,14 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       view_width: () => target.viewports[0]?.width ?? 1,
       view_height: () => target.viewports[0]?.height ?? 1,
       draw_fullscreen() { gl.drawArrays(gl.TRIANGLES, 0, 3); },
+      /// The program and state in use, for real, but nowhere: graphics chips put off work until the first draw.
+      draw_nowhere() {
+        const v = gl.getParameter(gl.VIEWPORT);
+        gl.viewport(0, 0, 0, 0);
+        gl.bindVertexArray(null); vao = 0;
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.viewport(...v);
+      },
       create_shadow_map(size) {
         const tex = gl.createTexture();
         gl.activeTexture(gl.TEXTURE0);
@@ -330,7 +349,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     else gl.texImage2D(t.target, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     return t;
   }
-  function freeTexture(t) { gl.deleteTexture(t.tex); }
+  function freeTexture(t) { t.gone = true; gl.deleteTexture(t.tex); }
   /// `pixels`: bytes, or anything the browser can draw.
   function fillTexture(t, width, height, pixels, layer = 0) {
     gl.activeTexture(SCRATCH);
@@ -362,7 +381,13 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   // A canvas the game paints on by name: each line of `ops` is a method or `property=` of the browser's 2D canvas
   // and its arguments, split by tabs. Strings start with a quote. (See crates/noodle/src/canvas.rs.)
   let sheet = null;
-  const pad = () => (sheet ??= document.createElement('canvas').getContext('2d'));
+  // In ordinary memory: the browser would rather paint on the graphics chip, and fetching it from there holds up a frame.
+  const pad = () => (sheet ??= document.createElement('canvas').getContext('2d', { willReadFrequently: true }));
+  function paintTexture(t, w, h, ops) {
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    fillTexture(t, w, h, paintCanvas(w, h, ops));
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); // array textures refuse it
+  }
   function paintCanvas(width, height, ops) {
     const c = pad();
     c.canvas.width = width; c.canvas.height = height; // also clears it and forgets every setting
@@ -514,7 +539,8 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     try { game.frame(now / 1000); } catch (e) { crashed(e); } finally { meter.gpuEnd(); }
     const ms = performance.now() - t0;
     state.perf.frames++; state.perf.engineMs += ms;
-    meter.add(t0, ms);
+    meter.add(t0, ms); fit.cpu = ms;
+    if (repaint.size) setTimeout(between);
     if (!ready && !game.waiting && !game.compiling) { ready = true; ui.loading?.classList.add('hidden'); }
   }
 
@@ -563,6 +589,30 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
     await session.updateTargetFrameRate(hz).catch((e) => report(`${hz} Hz refused: ${e}`));
     report(`asked for ${hz} Hz, running at ${session.frameRate ?? '?'} Hz`);
   }
+  // When the graphics chip can't quite keep up, a slightly softer picture is far easier on the eyes than missed frames.
+  // Lower the resolution a little at a time, and try for more again once all has been well for a while.
+  const fit = (state.fit = { scale: 1, last: 0, lost: [], frame: 0, wait: 0, patience: 600, raised: 0, cpu: 0 });
+  function fitResolution(time, views) {
+    const rate = state.session.frameRate ?? hz, frames = ((time - fit.last) * rate) / 1000, n = ++fit.frame;
+    fit.last = time;
+    // How many frames' worth of time went missing in the last second. Not how many came late: the headset evens out its
+    // clock. One or two are normal: with less to do it slows its graphics chip down, sometimes a little too far. Long gaps are hitches or pauses, and a busy processor isn't helped by fewer pixels.
+    fit.lost.push(frames < 3.5 && fit.cpu < 600 / rate ? frames - 1 : 0);
+    if (fit.lost.length > rate) fit.lost.shift();
+    const lost = fit.lost.reduce((a, b) => a + b, 0);
+    if (rate && !state.probe && n > fit.wait) {
+      if (lost > 4.5 && fit.scale > leastScale) {
+        // Going back up was a mistake: leave it longer next time.
+        if (fit.raised && n - fit.raised < rate * 10) fit.patience = Math.min(fit.patience * 2, 10000);
+        fit.scale = Math.max(leastScale, fit.scale - 0.08);
+        fit.lost.length = 0; fit.wait = n + rate / 3; fit.raised = 0;
+      } else if (lost < 2.5 && fit.scale < 1 && n > fit.wait + fit.patience) {
+        fit.scale = Math.min(1, fit.scale + 0.08);
+        fit.wait = fit.raised = n;
+      }
+    }
+    for (const v of views) v.requestViewportScale?.(state.probe ? 1 : fit.scale);
+  }
   // The meshes have their simpler versions now, so a rate that was too much while loading may be fine after all.
   function lighter() {
     if (!state.session || state.probe || !(hz < allRates[0])) return;
@@ -571,7 +621,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
   }
   function holdRate(fps) {
     if (state.probe) return; // a stress test overloads things on purpose
-    slow = fps < hz * 0.95 ? slow + 1 : 0;
+    slow = fps < hz * 0.95 && fit.scale <= leastScale ? slow + 1 : 0;
     // Two bad stretches in a row, so one hitch while loading doesn't count.
     if (slow >= 2 && rates.length && state.session) nextRate(state.session);
   }
@@ -604,6 +654,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       requestAnimationFrame(flatLoop);
     });
     state.session = session; state.mode = xr.kind;
+    Object.assign(fit, { scale: 1, last: 0, lost: [], wait: fit.frame + 60, patience: 600, raised: 0 });
     status('');
     meter.reset();
     if (ui.vrButton) ui.vrButton.textContent = 'Exit VR';
@@ -631,6 +682,8 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         kind: msaa ? 'multiview + 4x MSAA' : 'multiview', width, height,
         begin(pose) {
           const sub = binding.getViewSubImage(layer, pose.views[0]);
+          // Not used, but the headset has to hear which part of its own picture the other eye gets, too.
+          if (pose.views[1]) binding.getViewSubImage(layer, pose.views[1]);
           let depth = sub.depthStencilTexture;
           if (!depth) {
             if (!ownDepth) {
@@ -717,6 +770,7 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
       // Button 6 is the thumb's resting place, not a button. Menu comes after it, or at 12 in some Quest browsers.
       for (const [k, i] of [[19, 3], [20, 4], [21, 5], [22, 7], [22, 12]]) d[o + k] ||= g.buttons[i]?.pressed ? 1 : 0;
     }
+    fitResolution(time, pose.views);
     xr.begin(pose);
     d[3] = target.multiview ? 1 : 0;
     runFrame(time);
@@ -750,11 +804,11 @@ export async function startNoodle({ canvas, ui = {}, assets = './assets/', wasmU
         if (cpu.length < 240) return;
         const s = game.stats();
         const frame = gaps.reduce((a, b) => a + b, 0) / gaps.length;
-        state.stats = { mode: state.mode, fps: 1000 / frame, cpu: mid(cpu, 0.5), cpu95: mid(cpu, 0.95), gpu: mid(gpu, 0.5), worst: mid(gaps, 0.99), draws: s[0], triangles: s[2], awake: s[5], bodies: s[4] };
+        state.stats = { mode: state.mode, fps: 1000 / frame, cpu: mid(cpu, 0.5), cpu95: mid(cpu, 0.95), gpu: mid(gpu, 0.5), worst: mid(gaps, 0.99), scale: fit.scale, draws: s[0], triangles: s[2], awake: s[5], bodies: s[4] };
         if (state.session) { report(this.line(state.stats)); holdRate(state.stats.fps); }
         cpu = []; gaps = []; gpu = [];
       },
-      line: (s) => `${s.mode} | ${s.fps.toFixed(1)} fps, engine ${s.cpu.toFixed(2)} ms (95%: ${s.cpu95.toFixed(2)}), gpu ${Number.isNaN(s.gpu) ? 'n/a' : s.gpu.toFixed(2) + ' ms'}, slowest frame ${s.worst.toFixed(1)} ms, ${s.draws} draws, ${s.triangles} tris, ${s.awake}/${s.bodies} bodies awake`,
+      line: (s) => `${s.mode} | ${s.fps.toFixed(1)} fps, engine ${s.cpu.toFixed(2)} ms (95%: ${s.cpu95.toFixed(2)}), gpu ${Number.isNaN(s.gpu) ? 'n/a' : s.gpu.toFixed(2) + ' ms'}, slowest frame ${s.worst.toFixed(1)} ms, ${s.draws} draws, ${s.triangles} tris, ${s.awake}/${s.bodies} bodies awake${s.scale < 1 ? `, resolution ${Math.round(s.scale * 100)}%` : ''}`,
     };
   }
 

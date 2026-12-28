@@ -30,6 +30,9 @@ game needs something from the engine, add it here as a feature any game could us
 - Painted looks: `look.rs` says what they are, `paint.rs` draws them, `shaders/look.glsl` is what their shaders share. Whatever a
   shader reads per vertex or copy is numbered in both `look.glsl` and `PaintMesh::slot`. `FrameUniforms` mirrors `common.glsl`.
 - After touching them, `tools/webtest/noodle-paint.mjs` compares them with three.js and `noodle-live-paint.mjs` tests live edits.
+- Tuning on a Quest: most guesses are wrong, so measure. Its clock speed moves with the load, so compare variants by drawing every
+  frame several times until the frame rate drops, take turns within one session, and look at a screenshot of both eyes. Found
+  to make no difference there: vertex layout, index order, drawing near things first, throwing away depth.
 - GPU timer queries are illegal while a multiview framebuffer is bound: draws get dropped silently.
 - `detail.rs` runs in two workers: more copies of the game's wasm, started by `help()` in `noodle.js`, that is only ever asked for
   `noodle_work` and `noodle_simplify`. Native builds have no worker, so tests hand over the result themselves (`simplify_now`).

@@ -42,7 +42,7 @@ function standIns() {
     const head = rigid(hands.head).matrix, back = pose.transform.inverse;
     // Each eye keeps its place in the head.
     const place = (t) => new XRRigidTransform(...split(new DOMMatrix(head).multiply(new DOMMatrix(back.matrix)).multiply(new DOMMatrix(t.matrix))));
-    return { transform: rigid(hands.head), views: pose.views.map((real) => ({ real, eye: real.eye, projectionMatrix: real.projectionMatrix, transform: place(real.transform) })) };
+    return { transform: rigid(hands.head), views: pose.views.map((real) => ({ real, eye: real.eye, projectionMatrix: real.projectionMatrix, transform: place(real.transform), requestViewportScale: (s) => real.requestViewportScale(s) })) };
   };
   const split = (m) => {
     // Quaternion of a pure rotation, whichever way round it is.
